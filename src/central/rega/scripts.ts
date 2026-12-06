@@ -475,3 +475,72 @@ if (!bFound) {
         Write("{\\"ok\\":true}");
     }
 }`;
+
+/**
+ * Addresses of the devices in the CCU inbox: `ReadyConfig()` is false until
+ * the operator confirms the device (WebUI "New devices" -> "Done", eq-3/occu
+ * `rega/esp/devices.fn` / `channels.fn` `setReadyConfig`). Emits
+ * `["<address>",...]`.
+ */
+export const LIST_INBOX_DEVICES = `! nodehomematic:listInboxDevices
+string sId;
+string sSep = "";
+Write("[");
+foreach(sId, root.Devices().EnumIDs()) {
+    object oDev = dom.GetObject(sId);
+    if (oDev) {
+        if (oDev.ReadyConfig() == false) {
+            Write(sSep);
+            Write("\\"" # oDev.Address() # "\\"");
+            sSep = ",";
+        }
+    }
+}
+Write("]");`;
+
+/**
+ * Take one device out of the CCU inbox, as the WebUI "Done" does: `ReadyConfig(true, false)`
+ * on the device and on each of its channels. Emits `{"ok":false}` for an unknown
+ * address, else `{"ok":true,"readyConfig":"true|false"}` read back from the device.
+ */
+export const CONFIRM_INBOX_DEVICE = `! nodehomematic:confirmInboxDevice
+string sAddress = "##address##";
+string sId;
+string sDevId = "";
+foreach(sId, root.Devices().EnumIDs()) {
+    object oTmp = dom.GetObject(sId);
+    if (oTmp) {
+        if (oTmp.Address() == sAddress) {
+            sDevId = sId;
+        }
+    }
+}
+if (sDevId == "") {
+    Write("{\\"ok\\":false}");
+} else {
+    object oDev = dom.GetObject(sDevId);
+    oDev.ReadyConfig(true, false);
+    foreach(sId, oDev.Channels().EnumIDs()) {
+        object oChn = dom.GetObject(sId);
+        if (oChn) {
+            oChn.ReadyConfig(true, false);
+        }
+    }
+    Write("{\\"ok\\":true,\\"readyConfig\\":\\"" # oDev.ReadyConfig() # "\\"}");
+}`;
+
+/**
+ * Acknowledge an alarm system variable (WebUI "Alarm messages" -> "Acknowledge"):
+ * `AlReceipt()` on the object, found by name or id. Emits `{"ok":false}` when no
+ * such object exists, else `{"ok":true,"name":<enc>,"alState":"<AlState>","value":"<State>"}`
+ * read back after the receipt.
+ */
+export const ACKNOWLEDGE_ALARM = `! nodehomematic:acknowledgeAlarm
+string sRef = "##name##";
+object oSv = dom.GetObject(sRef);
+if (!oSv) {
+    Write("{\\"ok\\":false}");
+} else {
+    oSv.AlReceipt();
+    Write("{\\"ok\\":true,\\"name\\":\\"" # oSv.Name().UriEncode() # "\\",\\"alState\\":\\"" # oSv.AlState() # "\\",\\"value\\":\\"" # oSv.State() # "\\"}");
+}`;

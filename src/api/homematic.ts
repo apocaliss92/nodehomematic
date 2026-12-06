@@ -75,6 +75,8 @@ import type {
   HmChannel,
   HmChannelLinkState,
   HmDeviceRename,
+  HmInboxConfirm,
+  HmAlarmAcknowledge,
   HmLink,
   HmLinkPressAction,
   HmLinkProfile,
@@ -770,6 +772,34 @@ export class Homematic {
     );
     this.#rememberNames([result.device, ...result.channels]);
     return result;
+  }
+
+  /**
+   * Addresses of the devices in the CCU inbox (ReGa `ReadyConfig()` false: paired,
+   * not yet confirmed). Read live, one ReGa round-trip. Needs WebUI credentials.
+   */
+  public async inboxAddresses(): Promise<string[]> {
+    return this.#requireTopology().inboxAddresses();
+  }
+
+  /**
+   * Take a device out of the CCU inbox, as the WebUI "Done" on a new device does
+   * (`ReadyConfig(true)` on the device and each channel). Resolves with the
+   * device's `ReadyConfig()` read back (`true` = confirmed). Needs WebUI credentials.
+   */
+  public async confirmInboxDevice(address: string): Promise<HmInboxConfirm> {
+    this.#requireKnownDevice(address);
+    return this.#requireTopology().confirmInboxDevice(address);
+  }
+
+  /**
+   * Acknowledge a CCU alarm system variable by name or id (ReGa `AlReceipt()`, the
+   * WebUI "Acknowledge"). An alarm variable is read-only for
+   * {@link Homematic.setSystemVariable}; this is how it is cleared. Resolves with
+   * the alarm state read back. Needs WebUI credentials.
+   */
+  public async acknowledgeAlarm(nameOrId: string): Promise<HmAlarmAcknowledge> {
+    return this.#requireTopology().acknowledgeAlarm(nameOrId);
   }
 
   /** Rename one channel (as JSON-RPC `Channel.setName`); resolves with the stored name. Needs WebUI credentials. */

@@ -120,6 +120,21 @@ export interface HmDeviceRename {
   readonly channels: readonly HmNamedObject[];
 }
 
+/** A device taken out of the CCU inbox; `readyConfig` is read back from the CCU (`true` = out of the inbox). */
+export interface HmInboxConfirm {
+  readonly address: string;
+  readonly readyConfig: boolean;
+}
+
+/** An alarm system variable after `AlReceipt()`, read back. */
+export interface HmAlarmAcknowledge {
+  readonly name: string;
+  /** ReGa `AlState()` as the CCU printed it. */
+  readonly alState: string;
+  /** `State()` of the variable; `null` when the CCU printed neither true nor false. */
+  readonly value: boolean | null;
+}
+
 /** A CCU room with its member channels. */
 export interface HmRoom {
   /** ReGa object id of the room. */

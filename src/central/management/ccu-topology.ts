@@ -4,12 +4,21 @@
  * `../rega/scripts.ts`). Every input is validated before a script runs; every
  * answer arrives as `unknown` and is narrowed here.
  */
-import type { HmDeviceRename, HmNamedObject, HmRoom } from '../../api/types.js';
+import type {
+  HmAlarmAcknowledge,
+  HmDeviceRename,
+  HmInboxConfirm,
+  HmNamedObject,
+  HmRoom,
+} from '../../api/types.js';
 import { ClientError, ValidationError } from '../../support/errors.js';
 import { decodeRegaName } from '../rega/rega-runner.js';
 import {
+  ACKNOWLEDGE_ALARM,
+  CONFIRM_INBOX_DEVICE,
   CREATE_ROOM,
   DELETE_ROOM,
+  LIST_INBOX_DEVICES,
   LIST_ROOMS,
   RENAME_CHANNEL,
   RENAME_DEVICE,
@@ -111,6 +120,38 @@ export class CcuTopology {
         })
       : [];
     return { device: { address, name: decodedName(answer['name']) }, channels };
+  }
+
+  /** Addresses of the devices in the CCU inbox (`ReadyConfig()` false). */
+  public async inboxAddresses(): Promise<string[]> {
+    const raw = await this.#rega('ReGa.runScript(listInboxDevices)', LIST_INBOX_DEVICES);
+    return Array.isArray(raw) ? raw.filter((a): a is string => typeof a === 'string' && a !== '') : [];
+  }
+
+  /** Take a device out of the inbox (`ReadyConfig(true)` on it and its channels); reads the state back. */
+  public async confirmInboxDevice(address: string): Promise<HmInboxConfirm> {
+    if (!DEVICE_ADDRESS.test(address)) {
+      throw new ValidationError(`Invalid device address "${address}".`);
+    }
+    const label = 'ReGa.runScript(confirmInboxDevice)';
+    const answer = okOf(await this.#rega(label, CONFIRM_INBOX_DEVICE, { address }), label);
+    if (answer['ok'] !== true) throw new ValidationError(`Unknown device "${address}".`);
+    return { address, readyConfig: answer['readyConfig'] === 'true' };
+  }
+
+  /** Acknowledge an alarm system variable by name or id (`AlReceipt()`); reads the alarm state back. */
+  public async acknowledgeAlarm(nameOrId: string): Promise<HmAlarmAcknowledge> {
+    const ref = validName(nameOrId, 'Alarm');
+    const label = 'ReGa.runScript(acknowledgeAlarm)';
+    const answer = okOf(await this.#rega(label, ACKNOWLEDGE_ALARM, { name: ref }), label);
+    if (answer['ok'] !== true) throw new ValidationError(`Unknown alarm "${ref}".`);
+    const alState = answer['alState'];
+    const value = answer['value'];
+    return {
+      name: decodedName(answer['name']),
+      alState: typeof alState === 'string' ? alState : '',
+      value: value === 'true' ? true : value === 'false' ? false : null,
+    };
   }
 
   /** Rename one channel; resolves with the name the CCU stored. */

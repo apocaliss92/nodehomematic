@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-06
+
+### Added
+
+- `Homematic.inboxAddresses()` lists the devices in the CCU inbox (ReGa `ReadyConfig()` false) in one round-trip.
+- `Homematic.confirmInboxDevice(address)` takes a device out of the CCU inbox like the WebUI "Done" (`ReadyConfig(true)` on the device and its channels) and resolves with the state read back.
+- `Homematic.acknowledgeAlarm(nameOrId)` acknowledges a CCU alarm system variable (ReGa `AlReceipt()`, the WebUI "Acknowledge"); such variables are read-only for `setSystemVariable`.
+
 ## [0.9.3] - 2026-11-21
 
 ### Added

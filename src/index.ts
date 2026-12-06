@@ -32,6 +32,8 @@ export type {
   HmChannelLinkState,
   HmCustomLinkProfile,
   HmDeviceRename,
+  HmInboxConfirm,
+  HmAlarmAcknowledge,
   HmLink,
   HmLinkPressAction,
   HmLinkProfile,
