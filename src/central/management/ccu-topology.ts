@@ -125,7 +125,9 @@ export class CcuTopology {
   /** Addresses of the devices in the CCU inbox (`ReadyConfig()` false). */
   public async inboxAddresses(): Promise<string[]> {
     const raw = await this.#rega('ReGa.runScript(listInboxDevices)', LIST_INBOX_DEVICES);
-    return Array.isArray(raw) ? raw.filter((a): a is string => typeof a === 'string' && a !== '') : [];
+    return Array.isArray(raw)
+      ? raw.filter((a): a is string => typeof a === 'string' && a !== '')
+      : [];
   }
 
   /** Take a device out of the inbox (`ReadyConfig(true)` on it and its channels); reads the state back. */
@@ -144,7 +146,13 @@ export class CcuTopology {
     const ref = validName(nameOrId, 'Alarm');
     const label = 'ReGa.runScript(acknowledgeAlarm)';
     const answer = okOf(await this.#rega(label, ACKNOWLEDGE_ALARM, { name: ref }), label);
-    if (answer['ok'] !== true) throw new ValidationError(`Unknown alarm "${ref}".`);
+    if (answer['ok'] !== true) {
+      throw new ValidationError(
+        answer['error'] === 'type'
+          ? `"${ref}" is not a system variable or alarm.`
+          : `Unknown alarm "${ref}".`,
+      );
+    }
     const alState = answer['alState'];
     const value = answer['value'];
     return {

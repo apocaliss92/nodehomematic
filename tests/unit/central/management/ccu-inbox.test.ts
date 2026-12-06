@@ -1,11 +1,15 @@
 /** Inbox membership, confirming a device out of the inbox and acknowledging an alarm, over a fake ReGa runner. */
 import { describe, it, expect } from 'vitest';
-import { CcuTopology, type RegaScriptRunner } from '../../../../src/central/management/ccu-topology.js';
+import {
+  CcuTopology,
+  type RegaScriptRunner,
+} from '../../../../src/central/management/ccu-topology.js';
 import {
   ACKNOWLEDGE_ALARM,
   CONFIRM_INBOX_DEVICE,
   LIST_INBOX_DEVICES,
 } from '../../../../src/central/rega/scripts.js';
+import { runScript, type RegaPostClient } from '../../../../src/central/rega/rega-runner.js';
 import { ValidationError } from '../../../../src/support/errors.js';
 
 interface Call {
@@ -85,5 +89,42 @@ describe('acknowledgeAlarm', () => {
     await expect(fake({ ok: false }).topology.acknowledgeAlarm('nope')).rejects.toBeInstanceOf(
       ValidationError,
     );
+  });
+});
+
+describe('acknowledgeAlarm guards and escaping', () => {
+  it('sets a binary alarm back to false after the receipt, and checks the object type first', () => {
+    expect(ACKNOWLEDGE_ALARM).toContain('IsTypeOf(OT_VARDP)');
+    expect(ACKNOWLEDGE_ALARM).toContain('IsTypeOf(OT_ALARMDP)');
+    expect(ACKNOWLEDGE_ALARM.indexOf('AlReceipt()')).toBeLessThan(
+      ACKNOWLEDGE_ALARM.indexOf('State(false)'),
+    );
+  });
+
+  it('names a wrong-type object as such, not as unknown', async () => {
+    await expect(
+      fake({ ok: false, error: 'type' }).topology.acknowledgeAlarm('Some device'),
+    ).rejects.toThrow(/not a system variable or alarm/);
+  });
+
+  it('emits a name with a quote and a backslash escaped in the ReGa literal', async () => {
+    const scripts: string[] = [];
+    const client: RegaPostClient = {
+      post: (_method, params) => {
+        scripts.push(String(params?.['script']));
+        return Promise.resolve('{"ok":true,"name":"x","alState":"false","value":"false"}');
+      },
+    };
+    const topology = new CcuTopology((_label, script, params) =>
+      runScript(client, 'sid', script, params),
+    );
+    await topology.acknowledgeAlarm('A "b" \\ c');
+    expect(scripts[0]).toContain('string sRef = "A \\"b\\" \\\\ c";');
+  });
+
+  it('refuses a device address with a quote before any script runs', async () => {
+    const { topology, calls } = fake({ ok: true });
+    await expect(topology.confirmInboxDevice('AB"CD')).rejects.toBeInstanceOf(ValidationError);
+    expect(calls).toHaveLength(0);
   });
 });

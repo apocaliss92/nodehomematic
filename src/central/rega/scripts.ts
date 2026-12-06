@@ -531,16 +531,25 @@ if (sDevId == "") {
 
 /**
  * Acknowledge an alarm system variable (WebUI "Alarm messages" -> "Acknowledge"):
- * `AlReceipt()` on the object, found by name or id. Emits `{"ok":false}` when no
- * such object exists, else `{"ok":true,"name":<enc>,"alState":"<AlState>","value":"<State>"}`
- * read back after the receipt.
+ * `AlReceipt()` on the object, found by name or id. A logic (binary) variable also
+ * has its state set to false afterwards, since the receipt alone is not known to
+ * reset it. Emits `{"ok":false,"error":"unknown"}` when no such object exists,
+ * `{"ok":false,"error":"type"}` when it is not a system variable / alarm, else
+ * `{"ok":true,"name":<enc>,"alState":"<AlState>","value":"<State>"}` read back.
  */
 export const ACKNOWLEDGE_ALARM = `! nodehomematic:acknowledgeAlarm
 string sRef = "##name##";
 object oSv = dom.GetObject(sRef);
 if (!oSv) {
-    Write("{\\"ok\\":false}");
+    Write("{\\"ok\\":false,\\"error\\":\\"unknown\\"}");
 } else {
-    oSv.AlReceipt();
-    Write("{\\"ok\\":true,\\"name\\":\\"" # oSv.Name().UriEncode() # "\\",\\"alState\\":\\"" # oSv.AlState() # "\\",\\"value\\":\\"" # oSv.State() # "\\"}");
+    if ((oSv.IsTypeOf(OT_VARDP) == false) && (oSv.IsTypeOf(OT_ALARMDP) == false)) {
+        Write("{\\"ok\\":false,\\"error\\":\\"type\\"}");
+    } else {
+        oSv.AlReceipt();
+        if (oSv.ValueType() == ivtBinary) {
+            oSv.State(false);
+        }
+        Write("{\\"ok\\":true,\\"name\\":\\"" # oSv.Name().UriEncode() # "\\",\\"alState\\":\\"" # oSv.AlState() # "\\",\\"value\\":\\"" # oSv.State() # "\\"}");
+    }
 }`;

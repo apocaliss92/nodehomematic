@@ -177,7 +177,8 @@ export interface HmKeyEventProgram {
  * is `{ ok: false, error }`; it never fails the whole diagnosis.
  */
 export type HmDiagnosisSection<T> =
-  { readonly ok: true; readonly data: T } | { readonly ok: false; readonly error: string };
+  | { readonly ok: true; readonly data: T }
+  | { readonly ok: false; readonly error: string };
 
 /** A VALUES / MASTER paramset as the interface returned it (parameter name -> raw value). */
 export type HmParamsetValues = Readonly<Record<string, unknown>>;

@@ -202,12 +202,14 @@ export async function diagnoseKeyEvents(
   const [maintenance, channels, rega] = await Promise.all([
     readMaintenance(source, device.interfaceId, maintenanceAddress),
     Promise.all(
-      keyChannels.map(async (channel): Promise<HmKeyChannelDiagnosis> => ({
-        address: channel.address,
-        type: channel.type ?? null,
-        xmlRpc: await readChannelXmlRpc(source, device.interfaceId, channel.address),
-        client: clientState(channel, channel.address, true),
-      })),
+      keyChannels.map(
+        async (channel): Promise<HmKeyChannelDiagnosis> => ({
+          address: channel.address,
+          type: channel.type ?? null,
+          xmlRpc: await readChannelXmlRpc(source, device.interfaceId, channel.address),
+          client: clientState(channel, channel.address, true),
+        }),
+      ),
     ),
     readRega(
       source,
