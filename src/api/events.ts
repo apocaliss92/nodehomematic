@@ -7,6 +7,7 @@
  */
 
 import type { HmValue } from '../model/converter.js';
+import type { HmDevice } from './types.js';
 
 /** Payload of a global `valueChanged` event. */
 export interface ValueChangedEvent {
@@ -31,6 +32,23 @@ export interface DeviceEvent {
   readonly device: string;
 }
 
+/**
+ * Payload of `deviceUpdated`: a known device was re-discovered after the CCU
+ * reported a changed descriptor (firmware version, available firmware, firmware
+ * update state, ...).
+ *
+ * The device object is REPLACED, not mutated: `HmDevice` snapshots obtained
+ * earlier (`devices()`, an earlier `deviceUpdated`) keep their old values, so a
+ * consumer swaps them for `snapshot`. `replaced` is always `true`; it is there
+ * so the contract is visible in the payload.
+ */
+export interface DeviceUpdatedEvent extends DeviceEvent {
+  /** The refreshed device; supersedes every earlier snapshot of `device`. */
+  readonly snapshot: HmDevice;
+  /** The previous device object was replaced, not mutated. */
+  readonly replaced: true;
+}
+
 /** Payload of an interface connection-state change. */
 export interface ConnectionEvent {
   readonly interfaceId: string;
@@ -41,6 +59,8 @@ export interface ConnectionEvent {
 export type HomematicEventMap = {
   valueChanged: ValueChangedEvent;
   deviceAdded: DeviceEvent;
+  /** A known device was re-discovered; see {@link DeviceUpdatedEvent}. */
+  deviceUpdated: DeviceUpdatedEvent;
   deviceRemoved: DeviceEvent;
   connection: ConnectionEvent;
   ready: void;

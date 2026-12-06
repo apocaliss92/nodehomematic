@@ -9,6 +9,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Homematic, createHomematicForTest } from '../../../src/api/homematic.js';
+import type { HmDevice } from '../../../src/api/types.js';
 import { CentralUnit } from '../../../src/central/central-unit.js';
 import type { InterfaceClient } from '../../../src/transport/interface-client.js';
 import { InMemoryStorageBackend } from '../../../src/central/store/storage-backend.js';
@@ -59,6 +60,8 @@ class StubClient {
     values: Record<string, XmlRpcValue>;
   }> = [];
   public masterValues: Record<string, unknown> = { CYCLIC_INFO_MSG_DIS: 30 };
+  /** Descriptor fields the CCU reports for VCU1 (firmware state), changeable mid-test. */
+  public parentDescriptor: Partial<DeviceDescription> = {};
 
   public constructor(private readonly idValue: string) {}
 
@@ -72,7 +75,9 @@ class StubClient {
     return Promise.resolve();
   }
   public listDevices(): Promise<DeviceDescription[]> {
-    return Promise.resolve([...DEVICES]);
+    return Promise.resolve(
+      DEVICES.map((d) => (d.ADDRESS === 'VCU1' ? { ...d, ...this.parentDescriptor } : d)),
+    );
   }
   public getParamsetDescription(
     channelAddress: string,
@@ -369,6 +374,34 @@ describe('Homematic facade', () => {
     await central.eventBus.publish({ type: 'deviceAdded', address: 'VCU1' });
     expect(added).toEqual(['VCU1']);
     expect(hm.devices()).toHaveLength(1);
+  });
+
+  it('an updateDevice callback publishes deviceUpdated with the refreshed firmware state', async () => {
+    const before = hm.devices()[0];
+    expect(before?.availableFirmware).toBeUndefined();
+    const updated: Array<{ device: string; replaced: true; snapshot: HmDevice }> = [];
+    const added: string[] = [];
+    hm.on('deviceUpdated', (e) => updated.push(e));
+    hm.on('deviceAdded', (e) => added.push(e.device));
+    stub.parentDescriptor = {
+      FIRMWARE: '1.8.8',
+      AVAILABLE_FIRMWARE: '1.8.10',
+      FIRMWARE_UPDATE_STATE: 'READY_FOR_UPDATE',
+    };
+    const body =
+      '<?xml version="1.0"?><methodCall><methodName>updateDevice</methodName><params>' +
+      `<param><value><string>${INTERFACE_ID}</string></value></param>` +
+      '<param><value><string>VCU1</string></value></param>' +
+      '<param><value><int>0</int></value></param></params></methodCall>';
+    await fetch(`http://127.0.0.1:${central.callbackPort}/`, { method: 'POST', body });
+    await vi.waitFor(() => expect(updated).toHaveLength(1));
+    expect(updated[0]?.device).toBe('VCU1');
+    expect(updated[0]?.replaced).toBe(true);
+    expect(updated[0]?.snapshot.availableFirmware).toBe('1.8.10');
+    expect(updated[0]?.snapshot.firmwareUpdateState).toBe('READY_FOR_UPDATE');
+    expect(hm.devices()[0]?.availableFirmware).toBe('1.8.10');
+    // deviceAdded keeps its meaning: a re-discovery is not an addition.
+    expect(added).toEqual([]);
   });
 
   it('once fires a listener a single time; off removes it', async () => {

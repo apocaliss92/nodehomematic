@@ -861,6 +861,11 @@ export class CentralUnit {
     this.deviceCache.removeDevice(interfaceId, deviceAddress);
     this.paramsetCache.removeDevice(interfaceId, deviceAddress);
     await this.discoverAddresses(interfaceId, [deviceAddress], false);
+    // The registry holds the refreshed descriptor; tell the consumers. A device
+    // the CCU no longer lists is not announced (nothing was refreshed).
+    if (this.registryStore.get(deviceAddress) !== undefined) {
+      await this.bus.publish({ type: 'deviceUpdated', address: deviceAddress });
+    }
   }
 
   private upsertNodes(nodes: readonly DeviceNode[]): void {

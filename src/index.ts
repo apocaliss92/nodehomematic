@@ -81,5 +81,6 @@ export type {
   HomematicEventMap,
   ValueChangedEvent,
   DeviceEvent,
+  DeviceUpdatedEvent,
   ConnectionEvent,
 } from './api/events.js';

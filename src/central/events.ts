@@ -29,6 +29,16 @@ export interface DeviceAddedEvent {
   readonly address: string;
 }
 
+/**
+ * A known device was re-discovered after an `updateDevice` callback: its
+ * descriptor (firmware, availability, ...) was refreshed in the registry. Not an
+ * addition: `deviceAdded` is not published for it.
+ */
+export interface DeviceUpdatedEvent {
+  readonly type: 'deviceUpdated';
+  readonly address: string;
+}
+
 /** A device was removed from the registry. */
 export interface DeviceRemovedEvent {
   readonly type: 'deviceRemoved';
@@ -73,6 +83,7 @@ export interface ReadyEvent {
 export type CentralEvent =
   | ValueReceivedEvent
   | DeviceAddedEvent
+  | DeviceUpdatedEvent
   | DeviceRemovedEvent
   | DevicesCreatedEvent
   | ConnectionStateChangedEvent
@@ -86,7 +97,7 @@ export type CentralEventType = CentralEvent['type'];
 /**
  * The natural routing key for an event, used by key-specific subscribers:
  * - `valueReceived` → the dpk unique id
- * - `deviceAdded` / `deviceRemoved` → the device address
+ * - `deviceAdded` / `deviceUpdated` / `deviceRemoved` → the device address
  * - `connectionStateChanged` / `recoveryStageChanged` / `systemError` → interfaceId
  * - `devicesCreated` / `ready` → `undefined` (no natural key)
  */
@@ -95,6 +106,7 @@ export function eventKey(event: CentralEvent): string | undefined {
     case 'valueReceived':
       return dpkToUniqueId(event.dpk);
     case 'deviceAdded':
+    case 'deviceUpdated':
     case 'deviceRemoved':
       return event.address;
     case 'connectionStateChanged':

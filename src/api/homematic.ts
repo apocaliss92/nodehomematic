@@ -1360,6 +1360,10 @@ export class Homematic {
         handler: (event) => this.#onDeviceAdded(event.address),
       }),
       bus.subscribe({
+        type: 'deviceUpdated',
+        handler: (event) => this.#onDeviceUpdated(event.address),
+      }),
+      bus.subscribe({
         type: 'deviceRemoved',
         handler: (event) => this.#onDeviceRemoved(event.address),
       }),
@@ -1431,6 +1435,26 @@ export class Homematic {
     }
     this.#rebuildCustomEntities();
     this.#emitter.emit('deviceAdded', { device: address });
+  }
+
+  /** A known device was re-discovered: replace the model object and tell consumers. */
+  #onDeviceUpdated(address: string): void {
+    const node = this.#central.registry.get(address);
+    if (node === undefined) return;
+    this.#removeDevice(address);
+    const device = buildDevice(node);
+    this.#indexDevice(device);
+    this.#rebuildCustomEntities();
+    this.#emitter.emit('deviceUpdated', {
+      device: address,
+      snapshot: toHmDevice(
+        device,
+        this.#roomsByDevice.get(address),
+        this.#functionsByDevice.get(address),
+        this.#renamedNames,
+      ),
+      replaced: true,
+    });
   }
 
   #onDeviceRemoved(address: string): void {
