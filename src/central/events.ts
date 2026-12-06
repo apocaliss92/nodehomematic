@@ -30,9 +30,10 @@ export interface DeviceAddedEvent {
 }
 
 /**
- * A known device was re-discovered after an `updateDevice` callback: its
- * descriptor (firmware, availability, ...) was refreshed in the registry. Not an
- * addition: `deviceAdded` is not published for it.
+ * A known device, still listed by the CCU, was re-discovered after an
+ * `updateDevice` callback: its descriptor (firmware, availability, ...) was
+ * refreshed in the registry. Not an addition (`deviceAdded` is not published),
+ * and never published for an address that was unknown before or is no longer listed.
  */
 export interface DeviceUpdatedEvent {
   readonly type: 'deviceUpdated';

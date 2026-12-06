@@ -650,9 +650,13 @@ export class CentralUnit {
       pingPongFor: (id) => this.runtimes.get(id)?.pingPong,
       now: this.now,
       hooks: {
-        onNewDevices: (id, addresses) => this.discoverAddresses(id, addresses, true),
+        onNewDevices: async (id, addresses) => {
+          await this.discoverAddresses(id, addresses, true);
+        },
         onUpdateDevice: (id, address) => this.reDiscoverDevice(id, address),
-        onReaddDevices: (id, addresses) => this.discoverAddresses(id, addresses, true),
+        onReaddDevices: async (id, addresses) => {
+          await this.discoverAddresses(id, addresses, true);
+        },
       },
     });
   }
@@ -833,9 +837,9 @@ export class CentralUnit {
     interfaceId: string,
     addresses: readonly string[],
     publish: boolean,
-  ): Promise<void> {
+  ): Promise<readonly DeviceNode[]> {
     const runtime = this.runtimes.get(interfaceId);
-    if (runtime === undefined) return;
+    if (runtime === undefined) return [];
     // The start-time snapshot predates a device that was just paired: re-read it.
     if (publish) await this.refreshDetails();
     const nodes = await discoverInterface({
@@ -853,6 +857,7 @@ export class CentralUnit {
       }
       await this.publishCreated(touched);
     }
+    return touched;
   }
 
   /** Re-discover a single device after an `updateDevice` hint. */
@@ -860,12 +865,20 @@ export class CentralUnit {
     const deviceAddress = deviceAddressOf(address);
     this.deviceCache.removeDevice(interfaceId, deviceAddress);
     this.paramsetCache.removeDevice(interfaceId, deviceAddress);
-    await this.discoverAddresses(interfaceId, [deviceAddress], false);
-    // The registry holds the refreshed descriptor; tell the consumers. A device
-    // the CCU no longer lists is not announced (nothing was refreshed).
-    if (this.registryStore.get(deviceAddress) !== undefined) {
-      await this.bus.publish({ type: 'deviceUpdated', address: deviceAddress });
+    const wasKnown = this.registryStore.get(deviceAddress) !== undefined;
+    const touched = await this.discoverAddresses(interfaceId, [deviceAddress], false);
+    // Announce only a KNOWN device the CCU still lists (the registry never drops
+    // nodes, so it cannot tell). A new device arrives through `newDevices` /
+    // `deviceAdded`; a device the CCU dropped refreshed nothing.
+    if (touched.length === 0) {
+      this.logger.debug(`updateDevice ${deviceAddress}: not listed by the CCU, no deviceUpdated`);
+      return;
     }
+    if (!wasKnown) {
+      this.logger.debug(`updateDevice ${deviceAddress}: not known before, left to newDevices`);
+      return;
+    }
+    await this.bus.publish({ type: 'deviceUpdated', address: deviceAddress });
   }
 
   private upsertNodes(nodes: readonly DeviceNode[]): void {

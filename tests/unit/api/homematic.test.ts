@@ -62,6 +62,10 @@ class StubClient {
   public masterValues: Record<string, unknown> = { CYCLIC_INFO_MSG_DIS: 30 };
   /** Descriptor fields the CCU reports for VCU1 (firmware state), changeable mid-test. */
   public parentDescriptor: Partial<DeviceDescription> = {};
+  /** Addresses the CCU stops listing. */
+  public readonly hidden = new Set<string>();
+  /** Devices the CCU lists beyond DEVICES. */
+  public extraDevices: DeviceDescription[] = [];
 
   public constructor(private readonly idValue: string) {}
 
@@ -76,7 +80,9 @@ class StubClient {
   }
   public listDevices(): Promise<DeviceDescription[]> {
     return Promise.resolve(
-      DEVICES.map((d) => (d.ADDRESS === 'VCU1' ? { ...d, ...this.parentDescriptor } : d)),
+      [...DEVICES, ...this.extraDevices]
+        .filter((d) => !this.hidden.has(d.ADDRESS.split(':')[0] ?? d.ADDRESS))
+        .map((d) => (d.ADDRESS === 'VCU1' ? { ...d, ...this.parentDescriptor } : d)),
     );
   }
   public getParamsetDescription(
@@ -402,6 +408,65 @@ describe('Homematic facade', () => {
     expect(hm.devices()[0]?.availableFirmware).toBe('1.8.10');
     // deviceAdded keeps its meaning: a re-discovery is not an addition.
     expect(added).toEqual([]);
+  });
+
+  function callback(method: string, params: string[]): Promise<Response> {
+    const body =
+      `<?xml version="1.0"?><methodCall><methodName>${method}</methodName><params>` +
+      params.map((p) => `<param><value>${p}</value></param>`).join('') +
+      '</params></methodCall>';
+    return fetch(`http://127.0.0.1:${central.callbackPort}/`, { method: 'POST', body });
+  }
+  const updateDevice = (address: string): Promise<Response> =>
+    callback('updateDevice', [
+      `<string>${INTERFACE_ID}</string>`,
+      `<string>${address}</string>`,
+      '<int>0</int>',
+    ]);
+  const stateEvent = (value: boolean): Promise<Response> =>
+    callback('event', [
+      `<string>${INTERFACE_ID}</string>`,
+      '<string>VCU1:1</string>',
+      '<string>STATE</string>',
+      `<boolean>${value ? 1 : 0}</boolean>`,
+    ]);
+
+  it('keeps the cached values across deviceUpdated and swallows an identical next push', async () => {
+    await stateEvent(true);
+    const ref = { device: 'VCU1', channel: 1, parameter: 'STATE' };
+    await vi.waitFor(() => expect(hm.getValue(ref)).toBe(true));
+    const updated: string[] = [];
+    const changes: unknown[] = [];
+    hm.on('deviceUpdated', (e) => updated.push(e.device));
+    hm.on('valueChanged', (e) => changes.push(e));
+    stub.parentDescriptor = { AVAILABLE_FIRMWARE: '1.8.10' };
+    await updateDevice('VCU1');
+    await vi.waitFor(() => expect(updated).toEqual(['VCU1']));
+    expect(hm.getValue(ref)).toBe(true);
+    await stateEvent(true);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(changes).toEqual([]);
+  });
+
+  it('publishes no deviceUpdated for an address the CCU no longer lists', async () => {
+    const updated: string[] = [];
+    hm.on('deviceUpdated', (e) => updated.push(e.device));
+    stub.hidden.add('VCU1');
+    await updateDevice('VCU1');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(updated).toEqual([]);
+    expect(hm.devices()).toHaveLength(1);
+  });
+
+  it('publishes no deviceUpdated for an address that was not known before', async () => {
+    const updated: string[] = [];
+    hm.on('deviceUpdated', (e) => updated.push(e.device));
+    stub.extraDevices = [
+      { ADDRESS: 'VCU2', TYPE: 'HmIP-SWDO', PARAMSETS: ['MASTER'], CHILDREN: [] },
+    ];
+    await updateDevice('VCU2');
+    await new Promise((r) => setTimeout(r, 100));
+    expect(updated).toEqual([]);
   });
 
   it('once fires a listener a single time; off removes it', async () => {

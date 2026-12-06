@@ -4,7 +4,7 @@
 
 ### Added
 
-- `deviceUpdated` event: after the CCU reports a changed device descriptor (`updateDevice`, e.g. a new `AVAILABLE_FIRMWARE` or `FIRMWARE_UPDATE_STATE`), the refreshed device is published as `{ device, snapshot, replaced: true }`. The device object is replaced, not mutated, so earlier `HmDevice` snapshots stay stale. `deviceAdded` is unchanged and is not published for a re-discovery.
+- `deviceUpdated` event: after the CCU reports a changed device descriptor (`updateDevice`, e.g. a new `AVAILABLE_FIRMWARE` or `FIRMWARE_UPDATE_STATE`), the refreshed device is published as `{ device, snapshot, replaced: true }`. The device object is replaced, not mutated, so earlier `HmDevice` snapshots stay stale. `deviceAdded` is unchanged and is not published for a re-discovery. An `updateDevice` for an address that was not known before, or that the CCU no longer lists, publishes nothing (new devices arrive through `deviceAdded`).
 
 ## [0.10.0] - 2026-12-06
 

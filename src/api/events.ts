@@ -33,7 +33,7 @@ export interface DeviceEvent {
 }
 
 /**
- * Payload of `deviceUpdated`: a known device was re-discovered after the CCU
+ * Payload of `deviceUpdated`: a known device, still listed by the CCU, was re-discovered after it
  * reported a changed descriptor (firmware version, available firmware, firmware
  * update state, ...).
  *

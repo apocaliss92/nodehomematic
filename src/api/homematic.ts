@@ -1395,8 +1395,10 @@ export class Homematic {
    * the facade subscribed) onto the freshly-built data points. Silent: this is a
    * one-shot catch-up, not a live change, so it emits no `valueChanged`.
    */
-  #backfillSeededValues(): void {
-    for (const dp of this.#dataPointsById.values()) {
+  #backfillSeededValues(
+    dataPoints: Iterable<GenericDataPoint> = this.#dataPointsById.values(),
+  ): void {
+    for (const dp of dataPoints) {
       const entry = this.#central.getValueEntry(dp.dpk);
       if (entry === undefined) continue;
       dp.applyCcuValue(entry.value, entry.at);
@@ -1444,6 +1446,8 @@ export class Homematic {
     this.#removeDevice(address);
     const device = buildDevice(node);
     this.#indexDevice(device);
+    // The rebuilt data points start empty: carry the cached values over, silently.
+    this.#backfillSeededValues(device.allDataPoints());
     this.#rebuildCustomEntities();
     this.#emitter.emit('deviceUpdated', {
       device: address,

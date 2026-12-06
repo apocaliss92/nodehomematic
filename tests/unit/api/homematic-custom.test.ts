@@ -6,7 +6,7 @@
  * the facade, then assert that `customEntities()` exposes typed snapshots and
  * that the command methods route a validated + converted write to the stub.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Homematic, createHomematicForTest } from '../../../src/api/homematic.js';
 import { CentralUnit } from '../../../src/central/central-unit.js';
 import type { InterfaceClient } from '../../../src/transport/interface-client.js';
@@ -218,6 +218,31 @@ describe('Homematic facade — custom entities', () => {
       targetTemperatureStep: 0.5,
     });
     expect(sw).toMatchObject({ kind: 'switch', device: 'SW1', channel: 'SW1:3', isOn: true });
+  });
+
+  it('deviceUpdated leaves one custom entity per device and a single data-point index', async () => {
+    const entitiesBefore = hm.customEntities().length;
+    const idsBefore = hm
+      .devices()
+      .flatMap((d) => d.channels.flatMap((c) => c.dataPoints.map((dp) => dp.id)));
+    expect(entitiesBefore).toBeGreaterThan(0);
+    const updated: string[] = [];
+    hm.on('deviceUpdated', (e) => updated.push(e.device));
+    const body =
+      '<?xml version="1.0"?><methodCall><methodName>updateDevice</methodName><params>' +
+      `<param><value><string>${INTERFACE_ID}</string></value></param>` +
+      '<param><value><string>SW1</string></value></param>' +
+      '<param><value><int>0</int></value></param></params></methodCall>';
+    await fetch(`http://127.0.0.1:${central.callbackPort}/`, { method: 'POST', body });
+    await vi.waitFor(() => expect(updated).toEqual(['SW1']));
+    expect(hm.customEntities()).toHaveLength(entitiesBefore);
+    const idsAfter = hm
+      .devices()
+      .flatMap((d) => d.channels.flatMap((c) => c.dataPoints.map((dp) => dp.id)));
+    expect(idsAfter.sort()).toEqual(idsBefore.sort());
+    expect(new Set(idsAfter).size).toBe(idsAfter.length);
+    // the index resolves every id to the rebuilt device (a stale one would still resolve)
+    expect(() => hm.getValue(idsAfter[0]!)).not.toThrow();
   });
 
   it('climateSetTemperature routes a converted SET_POINT_TEMPERATURE write', async () => {
