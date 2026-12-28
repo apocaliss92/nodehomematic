@@ -1025,13 +1025,26 @@ export class CentralUnit {
         const valuesParams = channel.parameters;
         for (const [parameter, specs] of valuesParams) {
           if (specs.VALUES === undefined || !specs.VALUES.readable) continue;
+          const dpk = makeDpkValues(interfaceId, channel.address, parameter);
+          const known = this.valueCache.get(dpk);
           try {
             const value = (await runtime.client.getValue(
               channel.address,
               parameter,
             )) as XmlRpcValue;
-            const dpk = makeDpkValues(interfaceId, channel.address, parameter);
-            this.valueCache.add(dpk, value, this.now());
+            // The CCU pushed this value while it was being read: the push is newer.
+            if (this.valueCache.get(dpk) !== known) continue;
+            const receivedAt = this.now();
+            this.valueCache.add(dpk, value, receivedAt);
+            // A read-back like the one at start: the data points take it, and the facade tells
+            // only what changed while the link was down.
+            await this.bus.publish({
+              type: 'valueReceived',
+              dpk,
+              value,
+              receivedAt,
+              origin: 'seed',
+            });
           } catch {
             // skip unreadable / transient failures during re-sync
           }

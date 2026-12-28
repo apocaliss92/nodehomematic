@@ -9,7 +9,7 @@
  * `valueChanged`; setValue reaching the CCU; getConfigParams/getConfig/setConfig
  * over the MASTER paramset (asserted against the FakeCcu); clean stop.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeCcu } from './fake-ccu/fake-ccu.js';
 import { Homematic, createHomematicForTest } from '../../src/api/homematic.js';
 import { InterfaceClient } from '../../src/transport/interface-client.js';
@@ -36,6 +36,17 @@ async function waitFor(
   }
 }
 
+const built: { central?: CentralUnit } = {};
+/** One lost link and its recovery: the next ping fails. */
+const central = {
+  recover: async (): Promise<void> => {
+    const unit = built.central!;
+    const ping = vi.spyOn(InterfaceClient.prototype, 'ping').mockResolvedValueOnce(false);
+    await unit.connectionCheck();
+    ping.mockRestore();
+  },
+};
+
 function buildFacade(fakeCcu: FakeCcu, storage: InMemoryStorageBackend): Homematic {
   // Build a real CentralUnit pointed at the fake CCU, injected into the facade.
   // A holder lets the InterfaceClient's callbackUrlProvider read the central's
@@ -59,8 +70,10 @@ function buildFacade(fakeCcu: FakeCcu, storage: InMemoryStorageBackend): Homemat
       }),
     timings: { connectionCheckMs: 60_000, valueRefreshMs: 60_000 },
     recoverySleep: () => Promise.resolve(),
+    tcpProbe: () => Promise.resolve(true),
   });
   holder.central = central;
+  built.central = central;
   return createHomematicForTest(
     {
       host: CALLBACK_HOST,
@@ -150,6 +163,53 @@ describe('facade cycle (fake CCU, real central + transport modules)', () => {
       parameter: 'STATE',
       value: true,
     });
+    expect(hm.getValue({ device: 'VCU0000001', channel: 1, parameter: 'STATE' })).toBe(true);
+  });
+
+  it('tells a value that changed while the link was down, once, before it says CONNECTED', async () => {
+    const seen: unknown[] = [];
+    hm.on('valueChanged', (e) => {
+      // LEVEL is first read here: the fake has no stored one at start.
+      if (e.parameter === 'STATE') seen.push([e.parameter, e.value]);
+    });
+    hm.on('connection', (e) => {
+      if (e.state === 'CONNECTED') {
+        seen.push(hm.getValue({ device: 'VCU0000001', channel: 1, parameter: 'STATE' }));
+      }
+    });
+    fakeCcu.setStoredValue('VCU0000001:1', 'STATE', true);
+
+    await central.recover();
+    expect(seen).toEqual([['STATE', true], true]);
+
+    // Nothing changed since: the next recovery is silent.
+    await central.recover();
+    expect(seen).toEqual([['STATE', true], true, true]);
+  });
+
+  it('keeps a value pushed while the older one was being read back', async () => {
+    const seen: unknown[] = [];
+    hm.on('valueChanged', (e) => {
+      if (e.parameter === 'STATE') seen.push(e.value);
+    });
+    const read = InterfaceClient.prototype.getValue;
+    const spy = vi.spyOn(InterfaceClient.prototype, 'getValue').mockImplementation(async function (
+      this: InterfaceClient,
+      address,
+      parameter,
+    ) {
+      const answer = await read.call(this, address, parameter);
+      if (address === 'VCU0000001:1' && parameter === 'STATE') {
+        await fakeCcu.emitEvent(address, parameter, true);
+        await waitFor(() => seen.length > 0);
+      }
+      return answer;
+    });
+    fakeCcu.setStoredValue('VCU0000001:1', 'STATE', false);
+
+    await central.recover();
+    spy.mockRestore();
+    expect(seen).toEqual([true]);
     expect(hm.getValue({ device: 'VCU0000001', channel: 1, parameter: 'STATE' })).toBe(true);
   });
 
