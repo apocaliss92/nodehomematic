@@ -1,10 +1,7 @@
 /**
  * Interval job scheduler.
  *
- * Runs registered jobs on their own `setInterval` cadence. During connection
- * trouble the central calls {@link Scheduler.pauseAllExcept} to suspend every
- * job but the connection-check, and {@link Scheduler.resume} to restart the
- * rest. A job whose `run` throws or rejects is caught and logged via the
+ * Runs registered jobs on their own `setInterval` cadence. A job whose `run` throws or rejects is caught and logged via the
  * injectable logger; it never tears down the loop. Uses real timers, so tests
  * drive it with `vi.useFakeTimers()`.
  */
@@ -65,26 +62,6 @@ export class Scheduler {
       clearInterval(timer);
     }
     this.timers.clear();
-  }
-
-  /** Suspend every job except the named one (keeps it running unchanged). */
-  public pauseAllExcept(name: string): void {
-    for (const [jobName, timer] of this.timers) {
-      if (jobName !== name) {
-        clearInterval(timer);
-        this.timers.delete(jobName);
-      }
-    }
-  }
-
-  /** Restart any registered job that is not currently armed. */
-  public resume(): void {
-    if (!this.started) return;
-    for (const job of this.jobs.values()) {
-      if (!this.timers.has(job.name)) {
-        this.arm(job);
-      }
-    }
   }
 
   /** Arm (or re-arm) the interval timer for a single job. */

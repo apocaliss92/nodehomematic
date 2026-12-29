@@ -91,11 +91,19 @@ export async function discoverInterface(opts: {
   readonly deviceCache: DeviceDescriptionCache;
   readonly paramsetCache: ParamsetDescriptionCache;
   readonly details?: DeviceDetails;
+  /** Take in only these devices; the others stay as the caches know them. */
+  readonly only?: ReadonlySet<string>;
 }): Promise<DeviceNode[]> {
-  const { source, deviceCache, paramsetCache, details } = opts;
+  const { source, deviceCache, paramsetCache, details, only } = opts;
   const interfaceId = source.interfaceId;
 
-  const entries = await source.listDevices();
+  const listed = await source.listDevices();
+  const entries =
+    only === undefined
+      ? listed
+      : listed.filter(
+          ({ ADDRESS }) => typeof ADDRESS === 'string' && only.has(deviceAddressOf(ADDRESS)),
+        );
 
   // 1. Cache every entry (devices and channels alike).
   for (const entry of entries) {

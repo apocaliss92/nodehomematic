@@ -82,3 +82,42 @@ describe('central/connection/PingPongTracker', () => {
     expect(t.unknownCount).toBe(0);
   });
 });
+
+describe('central/connection/PingPongTracker unheard checks', () => {
+  /** One check the CCU answers, whose PONG never comes. */
+  const unanswered = (t: PingPongTracker, times: number): void => {
+    for (let i = 0; i < times; i++) {
+      t.beginCheck();
+      t.handleSendPing(`lost-${i}`);
+      t.handleCheckAnswered();
+    }
+  };
+
+  it('counts only once a PONG was seen, and starts anew with a registration', () => {
+    const t = new PingPongTracker();
+    unanswered(t, 5);
+    expect(t.isUnheard()).toBe(false);
+    t.handleEvent();
+    t.handleReceivedPong('lost-0');
+    unanswered(t, 2);
+    expect(t.isUnheard()).toBe(false);
+    unanswered(t, 1);
+    expect(t.isUnheard()).toBe(true);
+    t.reset();
+    unanswered(t, 5);
+    expect(t.isUnheard()).toBe(false);
+  });
+
+  it('does not count a check whose PONG came before the ping was answered', () => {
+    const t = new PingPongTracker();
+    for (let i = 0; i < 5; i++) {
+      t.beginCheck();
+      t.handleSendPing(`p-${i}`);
+      t.handleEvent();
+      t.handleReceivedPong(`p-${i}`);
+      t.handleCheckAnswered();
+    }
+    unanswered(t, 2);
+    expect(t.isUnheard()).toBe(false);
+  });
+});

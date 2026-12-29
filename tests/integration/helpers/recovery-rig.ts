@@ -10,6 +10,7 @@ import type { AddressInfo } from 'node:net';
 import { FakeCcu } from '../fake-ccu/fake-ccu.js';
 import { createHomematicForTest, type Homematic } from '../../../src/api/homematic.js';
 import { InterfaceClient } from '../../../src/transport/interface-client.js';
+import { CircuitBreaker } from '../../../src/transport/resilience/circuit-breaker.js';
 import {
   InMemoryStorageBackend,
   type StorageBackend,
@@ -21,18 +22,23 @@ const HOST = '127.0.0.1';
 const CENTRAL_NAME = 'TestCCU';
 const READ_WRITE_EVENT = 1 | 2 | 4;
 /** How long a call to a silent interface lasts in these tests. */
-const RPC_TIMEOUT_MS = 150;
+const RPC_TIMEOUT_MS = 100;
 
 /** The recovery waits of one central: held, or passed at once. */
 export class Waits {
   private open = false;
   private held: Array<() => void> = [];
 
-  public readonly sleep = (): Promise<void> =>
-    new Promise((resolve) => {
+  /** The time that passed in these waits: the clock of the circuit breakers. */
+  public waitedMs = 0;
+
+  public readonly sleep = async (ms: number): Promise<void> => {
+    await new Promise<void>((resolve) => {
       if (this.open) setTimeout(resolve, 1);
       else this.held.push(resolve);
     });
+    this.waitedMs += ms;
+  };
 
   /** Let every wait pass, now and from here on. */
   public pass(): void {
@@ -46,26 +52,38 @@ export class Waits {
   }
 }
 
-/** A lock-like device: a STATE that can be read, and an event-only REPORT. */
-export async function startInterface(address: string, port = 0): Promise<FakeCcu> {
-  const channel = `${address}:1`;
-  const fake = new FakeCcu({
-    onlyExtraDevices: true,
-    extraDevices: [
-      { ADDRESS: address, TYPE: 'TEST-LOCK', PARAMSETS: ['MASTER'], CHILDREN: [channel] },
-      { ADDRESS: channel, TYPE: 'TEST-CHANNEL', PARENT: address, PARAMSETS: ['VALUES'] },
+const VALUES = {
+  STATE: { TYPE: 'BOOL', OPERATIONS: READ_WRITE_EVENT, FLAGS: 1 },
+  LEVEL: { TYPE: 'INTEGER', OPERATIONS: READ_WRITE_EVENT, FLAGS: 1 },
+  REPORT: { TYPE: 'INTEGER', OPERATIONS: 4, FLAGS: 1 },
+  PRESS_SHORT: { TYPE: 'ACTION', OPERATIONS: READ_WRITE_EVENT, FLAGS: 1 },
+} as const;
+
+/** Pair a device with `channels` channels like the one of {@link startInterface}. */
+export function pairDevice(fake: FakeCcu, address: string, channels = 1): void {
+  const all = Array.from({ length: channels }, (_, index) => `${address}:${index + 1}`);
+  fake.addDevices(
+    [
+      { ADDRESS: address, TYPE: 'TEST-LOCK', PARAMSETS: ['MASTER'], CHILDREN: all },
+      ...all.map((channel) => ({
+        ADDRESS: channel,
+        TYPE: 'TEST-CHANNEL',
+        PARENT: address,
+        PARAMSETS: ['VALUES'],
+      })),
     ],
-    extraParamsets: {
-      [`${channel}|VALUES`]: {
-        STATE: { TYPE: 'BOOL', OPERATIONS: READ_WRITE_EVENT, FLAGS: 1 },
-        LEVEL: { TYPE: 'INTEGER', OPERATIONS: READ_WRITE_EVENT, FLAGS: 1 },
-        REPORT: { TYPE: 'INTEGER', OPERATIONS: 4, FLAGS: 1 },
-        PRESS_SHORT: { TYPE: 'ACTION', OPERATIONS: READ_WRITE_EVENT, FLAGS: 1 },
-      },
-    },
-  });
-  fake.setStoredValue(channel, 'STATE', false);
-  fake.setStoredValue(channel, 'LEVEL', 1);
+    Object.fromEntries(all.map((channel) => [`${channel}|VALUES`, VALUES])),
+  );
+  for (const channel of all) {
+    fake.setStoredValue(channel, 'STATE', false);
+    fake.setStoredValue(channel, 'LEVEL', 1);
+  }
+}
+
+/** A lock-like device: a STATE that can be read, and an event-only REPORT. */
+export async function startInterface(address: string, port = 0, channels = 1): Promise<FakeCcu> {
+  const fake = new FakeCcu({ onlyExtraDevices: true });
+  pairDevice(fake, address, channels);
   await fake.start(port);
   return fake;
 }
@@ -115,6 +133,7 @@ export function buildRig(options: RigOptions): Rig {
         host: HOST,
         port: options.ports[iface]!,
         timeoutMs: RPC_TIMEOUT_MS,
+        circuitBreaker: new CircuitBreaker({ now: () => waits.waitedMs }),
         callbackUrlProvider: () => `http://${HOST}:${central.callbackPort}`,
       }),
     timings: { connectionCheckMs: 3_600_000, valueRefreshMs: 3_600_000 },
@@ -125,6 +144,8 @@ export function buildRig(options: RigOptions): Rig {
   hm.on('connection', (e) => told.push(`${name(e.interfaceId)} ${e.state}`));
   hm.on('deviceAdded', (e) => told.push(`added ${e.device}`));
   hm.on('valueChanged', (e) => told.push(`${e.device} ${e.parameter}=${String(e.value)}`));
-  hm.on('valueUnread', (e) => told.push(`${e.device} ${e.parameter} unread`));
+  hm.on('valueUnread', (e) =>
+    told.push(`${e.device} ${e.parameter} ${e.kept ? 'unconfirmed' : 'unread'}`),
+  );
   return { hm, central, waits, told };
 }

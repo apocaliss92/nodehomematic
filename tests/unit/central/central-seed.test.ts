@@ -35,6 +35,8 @@ class StubClient {
   /** Runs while `getParamset(VCU1:1)` is answered. */
   public beforeAnswer: () => Promise<void> = () => Promise.resolve();
 
+  public answer: Record<string, unknown> = { STATE: true };
+
   public constructor(private readonly id: string) {}
   public get interfaceId(): string {
     return this.id;
@@ -59,10 +61,14 @@ class StubClient {
       throw new Error('channel does not support getParamset VALUES');
     }
     await this.beforeAnswer();
-    return { STATE: true };
+    return this.answer;
   }
-  public ping(): Promise<boolean> {
-    return Promise.resolve(true);
+  /** How long each ping of a check may take. */
+  public readonly pingTimeouts: (number | undefined)[] = [];
+  public pingAnswers = true;
+  public ping(_token?: string, timeoutMs?: number): Promise<boolean> {
+    this.pingTimeouts.push(timeoutMs);
+    return Promise.resolve(this.pingAnswers);
   }
 }
 
@@ -99,6 +105,32 @@ describe('CentralUnit initial-value seeding', () => {
     };
     await central.start();
     expect(central.getValue(makeDpk(INTERFACE_ID, 'VCU1:1', 'VALUES', 'STATE'))).toBe(false);
+  });
+
+  it('drops the answer to a read that was under way when it was stopped', async () => {
+    stub.answer = {};
+    await central.start();
+    stub.answer = { STATE: true };
+    stub.beforeAnswer = () => central.stop();
+    await expect(central.refreshInterface(Interface.HMIP_RF)).resolves.toBe(false);
+    expect(central.getValue(makeDpk(INTERFACE_ID, 'VCU1:1', 'VALUES', 'STATE'))).toBeUndefined();
+  });
+
+  it('gives a slow interface as long as a single call may take, in three pings', async () => {
+    await central.start();
+    stub.pingTimeouts.length = 0;
+    stub.pingAnswers = false;
+    const states: string[] = [];
+    central.eventBus.subscribe({
+      type: 'connectionStateChanged',
+      handler: ({ state }) => {
+        states.push(state);
+        if (state === 'RECONNECTING') void central.stop();
+      },
+    });
+    await central.connectionCheck();
+    expect(states[0]).toBe('RECONNECTING');
+    expect(stub.pingTimeouts).toEqual([10_000, 20_000, 30_000]);
   });
 
   it('seeds the working channel, tolerates the failing one, and logs a summary', async () => {

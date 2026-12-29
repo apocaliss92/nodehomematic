@@ -29,9 +29,14 @@ export interface ValueChangedEvent {
 
 /**
  * Payload of `valueUnread`: after a lost link (or in `refreshInterface()`) the
- * interface answers again, but this value could not be read. It reads `null`
- * until the CCU sends or answers it; when it was known before, a `valueChanged`
- * with `value: null` follows.
+ * interface answers again, but whether this value is still true is not known.
+ *
+ * - `kept: false`: it could not be read. It reads `null` until the CCU sends or
+ *   answers it (the library goes on asking); when it was known before, a
+ *   `valueChanged` with `value: null` follows.
+ * - `kept: true`: the CCU never lets it be read, only sends it as an event.
+ *   `getValue()` returns the old value until the next event, which is told as
+ *   `valueChanged` only when it differs. Whether to trust it is up to you.
  */
 export interface ValueUnreadEvent {
   /** Stable data-point id (dpk encoded). */
@@ -44,6 +49,8 @@ export interface ValueUnreadEvent {
   readonly parameter: string;
   /** The value that is no longer known to be true; `null` when none was. */
   readonly prevValue: HmValue;
+  /** Whether `getValue()` still returns `prevValue`. */
+  readonly kept: boolean;
   /** Epoch-ms timestamp. */
   readonly ts: number;
 }
@@ -75,7 +82,8 @@ export interface ConnectionEvent {
   /** `<centralName>-<interface>`, e.g. `nodehomematic-HmIP-RF`. */
   readonly interfaceId: string;
   /**
-   * `CONNECTED`: the callback is registered and the values were read again. Any
+   * `CONNECTED`: the callback is registered and the values were read again; those
+   * that could not be were told as `valueUnread` before. Any
    * other state (`RECONNECTING`; `FAILED` after several attempts, which go on):
    * the interface does not answer, and its values are those from before.
    */

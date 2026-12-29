@@ -302,8 +302,24 @@ export class FakeCcu {
   private initFaults = 0;
   /** `${address}|${parameter}` whose `getValue` faults. */
   private readonly valueFaults = new Set<string>();
-  /** Run before each `getValue` is answered (a test changes the world mid-read). */
-  private beforeGetValue: ((address: string, parameter: string) => void) | undefined;
+  /** Run before each value read is answered (a test changes the world mid-read). */
+  private beforeRead: ((address: string) => void) | undefined;
+  /** Channels whose paramset descriptions fault. */
+  private readonly undescribed = new Set<string>();
+  /** Run before a de-registration (`init` with one argument) is answered. */
+  private beforeDeinit: (() => void) | undefined;
+  /** Run before a registration is answered. */
+  private beforeInit: (() => void) | undefined;
+  /** How many of the next pings are never answered. */
+  private pingsToIgnore = 0;
+  /** How many of the next value reads are never answered, while everything else is. */
+  private readsToIgnore = 0;
+  /** When true, no PONG is pushed. */
+  private pongsMuted = false;
+  /** Callback registrations accepted. */
+  private registrations = 0;
+  /** XML-RPC requests received, answered or not. */
+  private requests = 0;
   /** XML-RPC method names served or refused, in order. */
   private readonly methodLog: string[] = [];
   /** When true, the WebUI answers HTTP 503 (a CCU still booting). */
@@ -318,9 +334,9 @@ export class FakeCcu {
   /** Count of `getParamsetDescription` calls served (for warm-start assertions). */
   private paramsetFetchCount = 0;
   /** Device descriptions served by `listDevices` (canned + any extras). */
-  private readonly devices: readonly DeviceDescription[];
+  private devices: readonly DeviceDescription[];
   /** Paramset descriptions (canned + any extras), keyed `${channel}|${key}`. */
-  private readonly paramsets: Readonly<Record<string, Record<string, ParameterData>>>;
+  private paramsets: Readonly<Record<string, Record<string, ParameterData>>>;
 
   public constructor(options: FakeCcuOptions = {}) {
     this.username = options.username ?? 'Admin';
@@ -346,7 +362,11 @@ export class FakeCcu {
   }
 
   private deviceDetail(): ReadonlyArray<Record<string, unknown>> {
-    return CANNED_DEVICE_DETAIL.map((device) => {
+    const canned = new Set(CANNED_DEVICE_DETAIL.map((device) => device['address']));
+    const paired = this.devices
+      .filter(({ ADDRESS }) => !canned.has(ADDRESS) && this.detailNames.has(ADDRESS))
+      .map(({ ADDRESS }) => ({ address: ADDRESS, name: '', channels: [] }));
+    return [...CANNED_DEVICE_DETAIL, ...paired].map((device: Record<string, unknown>) => {
       const channels = device['channels'];
       return {
         ...device,
@@ -399,15 +419,75 @@ export class FakeCcu {
     this.initFaults = count;
   }
 
-  /** Make `getValue` of one value fault (or answer again). */
+  /** Pair a device: `listDevices` lists it from now on (nothing is announced). */
+  public addDevices(
+    devices: readonly DeviceDescription[],
+    paramsets: Readonly<Record<string, Record<string, ParameterData>>> = {},
+  ): void {
+    this.devices = [...this.devices, ...devices];
+    this.paramsets = { ...this.paramsets, ...paramsets };
+  }
+
+  /** Announce every device, as a CCU does after a registration we answer with no known device. */
+  public async announceAll(): Promise<void> {
+    await this.emitNewDevices(this.devices.map(({ ADDRESS, TYPE }) => ({ ADDRESS, TYPE })));
+  }
+
+  /** Make `getParamsetDescription` of a channel fault (or answer again). */
+  public failParamsetDescriptions(channelAddress: string, fails: boolean): void {
+    if (fails) this.undescribed.add(channelAddress);
+    else this.undescribed.delete(channelAddress);
+  }
+
+  /** Never answer the next `count` pings. */
+  public ignoreNextPings(count: number): void {
+    this.pingsToIgnore = count;
+  }
+
+  /** Never answer the next `count` value reads; everything else is answered. */
+  public ignoreNextReads(count: number): void {
+    this.readsToIgnore = count;
+  }
+
+  /** Answer pings without pushing their PONG (or push it again). */
+  public mutePongs(muted: boolean): void {
+    this.pongsMuted = muted;
+  }
+
+  /** Forget the callback, as a restart does that nobody noticed. */
+  public forgetRegistration(): void {
+    this.registration = undefined;
+  }
+
+  /** Callback registrations accepted so far. */
+  public get registrationCount(): number {
+    return this.registrations;
+  }
+
+  /** XML-RPC requests received so far, answered or not. */
+  public get requestCount(): number {
+    return this.requests;
+  }
+
+  /** Run `hook` before a de-registration is answered. */
+  public onDeinit(hook: (() => void) | undefined): void {
+    this.beforeDeinit = hook;
+  }
+
+  /** Run `hook` before a registration is answered. */
+  public onInit(hook: (() => void) | undefined): void {
+    this.beforeInit = hook;
+  }
+
+  /** Make reads of one value fault, and of the VALUES paramset holding it (or answer again). */
   public setValueFault(address: string, parameter: string, faults: boolean): void {
     if (faults) this.valueFaults.add(valueKey(address, parameter));
     else this.valueFaults.delete(valueKey(address, parameter));
   }
 
-  /** Run `hook` before each `getValue` is answered. */
-  public onGetValue(hook: ((address: string, parameter: string) => void) | undefined): void {
-    this.beforeGetValue = hook;
+  /** Run `hook` before each value read is answered. */
+  public onRead(hook: ((address: string) => void) | undefined): void {
+    this.beforeRead = hook;
   }
 
   /** How often an XML-RPC method was called. */
@@ -625,7 +705,7 @@ export class FakeCcu {
    * the callerId is not a string (defensive — a real ping carries a string).
    */
   private schedulePong(callerId: XmlRpcValue | undefined): void {
-    if (typeof callerId !== 'string') return;
+    if (typeof callerId !== 'string' || this.pongsMuted) return;
     if (this.registration === undefined) return;
     queueMicrotask(() => {
       // The client may be gone by now: a CCU does not mind.
@@ -654,6 +734,7 @@ export class FakeCcu {
   // --- XML-RPC interface endpoint -----------------------------------------
 
   private handleXmlRpc(body: Buffer, res: ServerResponse): void {
+    this.requests += 1;
     if (this.silent) return;
     if (this.down) {
       // Simulated outage: the socket still accepts (TCP up) but the RPC layer
@@ -676,12 +757,25 @@ export class FakeCcu {
       return;
     }
 
+    if (this.leavesUnanswered(methodName)) return;
     try {
       const result = this.dispatchXmlRpc(methodName, params);
       writeXml(res, serializeMethodResponse(result));
     } catch (err) {
       writeXml(res, serializeFault(-1, err instanceof Error ? err.message : String(err)));
     }
+  }
+
+  private leavesUnanswered(method: string): boolean {
+    if (method === 'ping' && this.pingsToIgnore > 0) {
+      this.pingsToIgnore -= 1;
+      return true;
+    }
+    if (this.readsToIgnore > 0 && (method === 'getParamset' || method === 'getValue')) {
+      this.readsToIgnore -= 1;
+      return true;
+    }
+    return false;
   }
 
   private dispatchXmlRpc(method: string, params: readonly XmlRpcValue[]): XmlRpcValue {
@@ -742,8 +836,11 @@ export class FakeCcu {
         this.initFaults -= 1;
         throw new Error('init refused');
       }
+      this.beforeInit?.();
+      this.registrations += 1;
       this.registration = { callbackUrl, interfaceId: asString(params[1], 'init interfaceId') };
     } else {
+      this.beforeDeinit?.();
       this.deregistration = callbackUrl;
       this.registration = undefined;
     }
@@ -765,6 +862,7 @@ export class FakeCcu {
     const channelAddress = asString(params[0], 'getParamsetDescription channelAddress');
     const paramsetKey = asString(params[1], 'getParamsetDescription paramsetKey');
     this.paramsetFetchCount += 1;
+    if (this.undescribed.has(channelAddress)) throw new Error('no description');
     const paramset = this.paramsets[`${channelAddress}|${paramsetKey}`];
     if (paramset === undefined) {
       // Unknown paramset → empty struct (defensive: discovery tolerates it).
@@ -790,6 +888,12 @@ export class FakeCcu {
       throw new Error(`Unknown Paramset: ${paramsetKey}`);
     }
     const description = this.paramsets[`${channelAddress}|${paramsetKey}`] ?? {};
+    if (paramsetKey === 'VALUES') {
+      this.beforeRead?.(channelAddress);
+      if (Object.keys(description).some((p) => this.valueFaults.has(valueKey(channelAddress, p)))) {
+        throw new Error('paramset not readable');
+      }
+    }
     const result: Record<string, XmlRpcValue> = {};
     for (const [parameter, data] of Object.entries(description)) {
       // A CCU answers only what can be read, not key presses or event-only values.
@@ -908,7 +1012,7 @@ export class FakeCcu {
   private handleGetValue(params: readonly XmlRpcValue[]): XmlRpcValue {
     const address = asString(params[0], 'getValue address');
     const parameter = asString(params[1], 'getValue parameter');
-    this.beforeGetValue?.(address, parameter);
+    this.beforeRead?.(address);
     if (this.valueFaults.has(valueKey(address, parameter))) throw new Error('value not readable');
     const stored = this.values.get(valueKey(address, parameter));
     // Default canned value when nothing has been set yet.

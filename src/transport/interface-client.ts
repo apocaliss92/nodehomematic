@@ -138,6 +138,8 @@ export class InterfaceClient {
   // for writes) to avoid head-of-line blocking. A single client instance is
   // acceptable here; the split can be introduced later behind this same API.
   private readonly client: XmlRpcClientLike;
+  /** The URL last registered: what a de-registration names, whatever the provider says by then. */
+  private registeredUrl: string | undefined;
 
   public constructor(options: InterfaceClientOptions) {
     this.centralName = options.centralName;
@@ -165,6 +167,11 @@ export class InterfaceClient {
     return buildInterfaceId(this.centralName, this.iface);
   }
 
+  /** How long the circuit breaker still refuses calls, in ms; 0 when it permits them. */
+  public get breakerOpenForMs(): number {
+    return this.breaker.openForMs;
+  }
+
   /** Current connection lifecycle state. */
   public get state(): ClientState {
     return this.machine.state;
@@ -184,8 +191,10 @@ export class InterfaceClient {
   public async initProxy(): Promise<void> {
     this.markInitializing();
     this.machine.transitionTo(ClientState.CONNECTING, 'initProxy');
+    const url = this.callbackUrlProvider();
+    this.registeredUrl = url;
     try {
-      await this.callGuarded('init', [this.callbackUrlProvider(), this.interfaceId], {
+      await this.callGuarded('init', [url, this.interfaceId], {
         bypassBreaker: true,
       });
       this.machine.transitionTo(ClientState.CONNECTED, 'initProxy ok');
@@ -202,17 +211,18 @@ export class InterfaceClient {
    */
   public async deinitProxy(): Promise<void> {
     try {
-      await this.callGuarded('init', [this.callbackUrlProvider()], { bypassBreaker: true });
+      const url = this.registeredUrl ?? this.callbackUrlProvider();
+      await this.callGuarded('init', [url], { bypassBreaker: true });
     } finally {
       this.markDisconnected('deinitProxy');
     }
   }
 
-  /** Liveness probe: `ping(callerId)` → bool. Waits {@link TIMEOUTS.ping} at most. */
-  public async ping(callerId?: string): Promise<boolean> {
+  /** Liveness probe: `ping(callerId)` → bool. Waits {@link TIMEOUTS.ping} unless told otherwise. */
+  public async ping(callerId?: string, timeoutMs: number = TIMEOUTS.ping): Promise<boolean> {
     const result = await this.callGuarded('ping', [callerId ?? this.interfaceId], {
       bypassBreaker: true,
-      timeoutMs: Math.min(TIMEOUTS.ping, this.timeoutMs),
+      timeoutMs: Math.min(timeoutMs, this.timeoutMs),
     });
     return result === true;
   }

@@ -73,6 +73,12 @@ export class CircuitBreaker {
     return true;
   }
 
+  /** How long an OPEN breaker still refuses calls, in ms; 0 when it permits them. */
+  public get openForMs(): number {
+    if (this.currentState !== CircuitState.OPEN) return 0;
+    return Math.max(0, this.openedAt + this.recoveryTimeoutMs - this.now());
+  }
+
   /** Record a successful protected call. */
   public recordSuccess(): void {
     if (this.currentState === CircuitState.HALF_OPEN) {

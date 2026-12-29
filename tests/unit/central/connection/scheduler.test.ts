@@ -21,41 +21,6 @@ describe('central/connection/Scheduler', () => {
     s.stop();
   });
 
-  it('pauseAllExcept keeps only the named job running', async () => {
-    const s = new Scheduler();
-    const a = vi.fn();
-    const b = vi.fn();
-    s.add({ name: 'a', intervalMs: 1000, run: a });
-    s.add({ name: 'b', intervalMs: 1000, run: b });
-    s.start();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(a).toHaveBeenCalledTimes(1);
-    expect(b).toHaveBeenCalledTimes(1);
-
-    s.pauseAllExcept('a');
-    await vi.advanceTimersByTimeAsync(2000);
-    expect(a).toHaveBeenCalledTimes(3);
-    expect(b).toHaveBeenCalledTimes(1);
-    s.stop();
-  });
-
-  it('resume restarts the paused jobs', async () => {
-    const s = new Scheduler();
-    const a = vi.fn();
-    const b = vi.fn();
-    s.add({ name: 'a', intervalMs: 1000, run: a });
-    s.add({ name: 'b', intervalMs: 1000, run: b });
-    s.start();
-    s.pauseAllExcept('a');
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(b).toHaveBeenCalledTimes(0);
-
-    s.resume();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(b).toHaveBeenCalledTimes(1);
-    s.stop();
-  });
-
   it('a throwing job does not stop the scheduler and is logged', async () => {
     const logger = { error: vi.fn() };
     const s = new Scheduler({ logger });

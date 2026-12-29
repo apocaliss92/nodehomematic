@@ -37,11 +37,15 @@ async function waitFor(
 }
 
 const built: { central?: CentralUnit } = {};
-/** One lost link and its recovery: the next ping fails. */
+/** One lost link and its recovery: no ping of the next check is answered. */
 const central = {
   recover: async (): Promise<void> => {
     const unit = built.central!;
-    const ping = vi.spyOn(InterfaceClient.prototype, 'ping').mockResolvedValueOnce(false);
+    const ping = vi
+      .spyOn(InterfaceClient.prototype, 'ping')
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false);
     await unit.connectionCheck();
     ping.mockRestore();
   },
@@ -192,19 +196,17 @@ describe('facade cycle (fake CCU, real central + transport modules)', () => {
     hm.on('valueChanged', (e) => {
       if (e.parameter === 'STATE') seen.push(e.value);
     });
-    const read = InterfaceClient.prototype.getValue;
-    const spy = vi.spyOn(InterfaceClient.prototype, 'getValue').mockImplementation(async function (
-      this: InterfaceClient,
-      address,
-      parameter,
-    ) {
-      const answer = await read.call(this, address, parameter);
-      if (address === 'VCU0000001:1' && parameter === 'STATE') {
-        await fakeCcu.emitEvent(address, parameter, true);
-        await waitFor(() => seen.length > 0);
-      }
-      return answer;
-    });
+    const read = InterfaceClient.prototype.getParamset;
+    const spy = vi
+      .spyOn(InterfaceClient.prototype, 'getParamset')
+      .mockImplementation(async function (this: InterfaceClient, address, paramsetKey) {
+        const answer = await read.call(this, address, paramsetKey);
+        if (address === 'VCU0000001:1') {
+          await fakeCcu.emitEvent(address, 'STATE', true);
+          await waitFor(() => seen.length > 0);
+        }
+        return answer;
+      });
     fakeCcu.setStoredValue('VCU0000001:1', 'STATE', false);
 
     await central.recover();

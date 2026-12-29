@@ -120,11 +120,12 @@ export class CallbackRouter {
   ): Promise<void> {
     // Any inbound event is also evidence the callback channel is alive.
     this.connectionState.recordEvent(interfaceId);
+    const tracker = this.pingPongFor(interfaceId);
+    tracker?.handleEvent();
 
     // A PONG event echoes a ping token in its value; reconcile it instead of
     // treating it as a data point value.
     if (parameter === PONG_PARAMETER) {
-      const tracker = this.pingPongFor(interfaceId);
       // The CCU broadcasts PONGs to EVERY registered client; only reconcile pongs
       // whose token is ours (`${interfaceId}#<seq>`). Foreign clients' pongs
       // (e.g. another central pinging the same CCU) are ignored so they don't

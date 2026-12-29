@@ -23,14 +23,16 @@ export interface ValueReceivedEvent {
   readonly origin?: 'event' | 'seed';
 }
 
-/**
- * A value held from before a lost link (or a refresh) could not be read again:
- * it is unknown from now on.
- */
+/** Whether a value held from before a lost link (or a refresh) is still true is not known. */
 export interface ValueUnreadEvent {
   readonly type: 'valueUnread';
   readonly dpk: DataPointKey;
-  /** Epoch millis when the value was given up. */
+  /**
+   * `false`: it could not be read and is forgotten. `true`: the CCU only sends it
+   * as an event, so the old value stays until the next one.
+   */
+  readonly kept: boolean;
+  /** Epoch millis when that was found out. */
   readonly at: number;
 }
 

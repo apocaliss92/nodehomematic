@@ -400,7 +400,8 @@ export class Homematic {
    * Check one interface now: ping it, register the callback again and re-read
    * its values (`name` as given in `interfaces`, e.g. `'HmIP-RF'`). Resolves
    * `true` when all of it worked. `false` means one of it failed: a value that
-   * could not be read is told as `valueUnread` and reads `null`; an interface
+   * could not be read is told as `valueUnread`, reads `null` and is tried again
+   * later (one the CCU only sends as an event does not count); an interface
    * that does not answer is told as a `connection` event and recovered.
    * Calls made while one is running share it. Throws {@link ValidationError}
    * for an interface that is not configured or before `start()`.
@@ -1400,7 +1401,7 @@ export class Homematic {
       }),
       bus.subscribe({
         type: 'valueUnread',
-        handler: (event) => this.#onValueUnread(event.dpk, event.at),
+        handler: (event) => this.#onValueUnread(event.dpk, event.at, event.kept),
       }),
       bus.subscribe({
         type: 'deviceAdded',
@@ -1476,11 +1477,11 @@ export class Homematic {
     });
   }
 
-  /** A value could not be read again: it is `null` from now on, and that is told. */
-  #onValueUnread(dpk: DataPointKey, at: number): void {
+  /** A value was not read again: it is `null` from now on unless `kept`, and that is told. */
+  #onValueUnread(dpk: DataPointKey, at: number, kept: boolean): void {
     const dp = this.#dataPointsById.get(dpkToUniqueId(dpk));
     if (dp === undefined) return;
-    const { changed, prev } = dp.forget();
+    const { changed, prev } = kept ? { changed: false, prev: dp.value } : dp.forget();
     const channel = dp.dpk.channelAddress;
     const point = {
       dpId: dp.id,
@@ -1490,19 +1491,18 @@ export class Homematic {
       prevValue: prev,
       ts: at,
     };
-    this.#emitter.emit('valueUnread', point);
+    this.#emitter.emit('valueUnread', { ...point, kept });
     if (changed) this.#emitter.emit('valueChanged', { ...point, value: null });
   }
 
   #onDeviceAdded(address: string): void {
     const node = this.#central.registry.get(address);
     if (node !== undefined) {
-      const known = this.#devicesByAddress.has(address);
       this.#removeDevice(address);
       const device = buildDevice(node);
       this.#indexDevice(device);
-      // The CCU lists known devices as new after a registration: they keep their values.
-      if (known) this.#backfillSeededValues(device.allDataPoints());
+      // A re-added device keeps what is known; a new one may have sent a value already.
+      this.#backfillSeededValues(device.allDataPoints());
     }
     this.#rebuildCustomEntities();
     this.#emitter.emit('deviceAdded', { device: address });

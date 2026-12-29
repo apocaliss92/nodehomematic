@@ -24,12 +24,11 @@ import {
   Interface,
   INTERFACE_PORTS,
   INTERFACE_REMOTE_PATH,
-  ParameterType,
   ParamsetKey,
 } from '../support/constants.js';
-import { CircuitBreakerOpenError, NoConnectionError, TimeoutError } from '../support/errors.js';
+import { NoConnectionError } from '../support/errors.js';
 import type { ParameterData } from '../transport/xmlrpc/types.js';
-import { dpkToUniqueId, makeDpk, type DataPointKey } from '../support/dpk.js';
+import type { DataPointKey } from '../support/dpk.js';
 import { ClientState } from '../transport/resilience/state-machine.js';
 import { InterfaceClient } from '../transport/interface-client.js';
 import { JsonRpcClient } from '../transport/jsonrpc/client.js';
@@ -46,13 +45,14 @@ import {
   ParamsetDescriptionCache,
   type LoadResult,
 } from './store/description-cache.js';
-import { ValueCache, type CachedValue } from './store/value-cache.js';
+import { ValueCache } from './store/value-cache.js';
 import {
   FileStorageBackend,
   InMemoryStorageBackend,
   type StorageBackend,
 } from './store/storage-backend.js';
 import { discoverInterface, mergeDetails, warmStart, type DeviceDetails } from './discovery.js';
+import { InterfaceValues } from './interface-values.js';
 import { HubFetcher } from './hub/hub-fetcher.js';
 import type { DeviceNode } from './graph.js';
 import { ConnectionStateTracker } from './connection/connection-state.js';
@@ -102,7 +102,7 @@ export interface CentralLogger {
 export interface CentralTimings {
   /** Connection-check cadence in ms (prod: 15000). */
   readonly connectionCheckMs?: number;
-  /** Periodic value-refresh cadence in ms (prod: 15000). */
+  /** Cadence of the slow tries to read what could not be read, in ms (prod: 60000). */
   readonly valueRefreshMs?: number;
 }
 
@@ -156,10 +156,16 @@ export interface CentralUnitOptions {
 }
 
 const DEFAULT_CONNECTION_CHECK_MS = 15_000;
-const DEFAULT_VALUE_REFRESH_MS = 15_000;
+const DEFAULT_VALUE_REFRESH_MS = 60_000;
 const CONNECTION_CHECK_JOB = 'connection-check';
 const VALUE_REFRESH_JOB = 'value-refresh';
 const TCP_CHECK_TIMEOUT_MS = 2_000;
+/**
+ * How long each ping of a check waits. Only when none is answered is the
+ * interface lost: a busy CCU may take long for one, and a kept-alive socket may
+ * be closed under one. Together as long as a single call may take.
+ */
+const PING_TIMEOUTS_MS = [10_000, 20_000, 30_000] as const;
 /** Max concurrent getParamset(VALUES) calls during initial-value seeding. */
 const SEED_CONCURRENCY = 8;
 const NOOP_LOGGER: CentralLogger = {
@@ -179,7 +185,15 @@ interface InterfaceRuntime {
   readonly pingPong: PingPongTracker;
   /** Monotonic counter producing unique ping tokens. */
   pingSeq: number;
-  /** The CCU accepted our callback for this interface at least once. */
+  /** Reads the values, and knows which could not be read. */
+  readonly values: InterfaceValues;
+  /** Device and channel addresses the CCU announced that were not looked at yet. */
+  readonly announced: Set<string>;
+  /** The latest discovery; the next one waits for it, so no device is found twice. */
+  discovering: Promise<unknown>;
+  /** The central let go of it: whatever is still under way must not register it. */
+  released: boolean;
+  /** The CCU accepted our callback, and the interface was not lost since. */
   registered: boolean;
   /** Its devices are in the registry (discovered, or from the cache). */
   discovered: boolean;
@@ -187,15 +201,6 @@ interface InterfaceRuntime {
   probing: boolean;
   /** The refresh under way, shared by its callers. */
   refreshing: Promise<boolean> | undefined;
-  /** The values held when the callback was last registered: old until read again. */
-  heldBefore: ReadonlyMap<string, CachedValue>;
-}
-
-/** A value that could not be read back, and how. */
-interface UnreadValue {
-  readonly dpk: DataPointKey;
-  /** `false`: the CCU only ever sends it as an event, so no read was tried. */
-  readonly readable: boolean;
 }
 
 /** The default recovery wait: ends early, leaving no timer, when it is aborted. */
@@ -540,6 +545,7 @@ export class CentralUnit {
       const silent = await this.open(run);
       await this.bus.publish({ type: 'ready' });
       for (const runtime of silent) void this.recover(runtime, 'no answer at start');
+      for (const runtime of this.runtimes.values()) void runtime.values.retryUnread();
     } catch (error: unknown) {
       if (this.run === run) this.started = false;
       await this.release();
@@ -580,6 +586,7 @@ export class CentralUnit {
     const [firstFailure] = failures.values();
     if (up.length === 0 && firstFailure !== undefined) throw firstFailure;
 
+    await Promise.all(up.map((runtime) => this.tryAddAnnounced(runtime)));
     if (this.fetchInitialValues) await this.seedInitialValues(up);
     this.assertCurrent(run);
 
@@ -621,14 +628,14 @@ export class CentralUnit {
 
     const runtimes = [...this.runtimes.values()];
     await Promise.all(
-      runtimes.map(async ({ registered, interfaceId, client }) => {
-        const state = this.connectionState.getState(interfaceId);
-        const away = state === ClientState.RECONNECTING || state === ClientState.FAILED;
-        this.connectionState.setState(interfaceId, ClientState.DISCONNECTED);
-        // An interface that is away cannot take the callback back; asking it would only wait.
-        if (!registered || away) return;
+      runtimes.map(async (runtime) => {
+        runtime.released = true;
+        runtime.values.stop();
+        this.connectionState.setState(runtime.interfaceId, ClientState.DISCONNECTED);
+        // One that was lost and not registered since has nothing to take back, and may only wait.
+        if (!runtime.registered) return;
         try {
-          await client.deinitProxy();
+          await runtime.client.deinitProxy();
         } catch {
           // best-effort teardown
         }
@@ -704,17 +711,30 @@ export class CentralUnit {
       const client = this.makeInterfaceClientFn(iface);
       const interfaceId = client.interfaceId;
       const pingPong = new PingPongTracker({ now: this.now });
+      const values = new InterfaceValues({
+        interfaceId,
+        client,
+        registry: this.registryStore,
+        valueCache: this.valueCache,
+        eventBus: this.bus,
+        now: this.now,
+        sleep: this.recoverySleep,
+        answers: async () => this.pingInterface(this.requireRuntime(interfaceId)),
+      });
       this.runtimes.set(interfaceId, {
         iface,
         interfaceId,
         client,
         pingPong,
         pingSeq: 0,
+        values,
+        announced: new Set(),
+        discovering: Promise.resolve(),
+        released: false,
         registered: false,
         discovered: false,
         probing: false,
         refreshing: undefined,
-        heldBefore: new Map(),
       });
       this.ifaceById.set(interfaceId, iface);
     }
@@ -764,13 +784,13 @@ export class CentralUnit {
       pingPongFor: (id) => this.runtimes.get(id)?.pingPong,
       now: this.now,
       hooks: {
-        onNewDevices: async (id, addresses) => {
-          await this.discoverAddresses(id, addresses, true);
-        },
-        onUpdateDevice: (id, address) => this.reDiscoverDevice(id, address),
-        onReaddDevices: async (id, addresses) => {
-          await this.discoverAddresses(id, addresses, true);
-        },
+        onNewDevices: (id, addresses) => this.onNewDevices(id, addresses),
+        onUpdateDevice: (id, address) =>
+          this.discoverInTurn(id, () => this.reDiscoverDevice(id, address)),
+        onReaddDevices: (id, addresses) =>
+          this.discoverInTurn(id, async () => {
+            await this.discoverAddresses(id, addresses, true);
+          }),
       },
     });
   }
@@ -860,7 +880,9 @@ export class CentralUnit {
     this.details = await this.fetchDetails();
     for (const runtime of unknown) {
       try {
-        await this.publishCreated(await this.discoverAll(runtime));
+        await this.discoverInTurn(runtime.interfaceId, async () => {
+          await this.publishCreated(await this.discoverAll(runtime));
+        });
       } catch (error: unknown) {
         failures.set(runtime, toError(error));
       }
@@ -876,6 +898,7 @@ export class CentralUnit {
         paramsetCache: this.paramsetCache,
         ...(this.details !== undefined ? { details: this.details } : {}),
       });
+      this.assertNotReleased(runtime);
       runtime.discovered = true;
       this.upsertNodes(nodes);
       return nodes;
@@ -897,59 +920,13 @@ export class CentralUnit {
    * the CCU with hundreds of simultaneous calls.
    */
   private async seedInitialValues(runtimes: readonly InterfaceRuntime[]): Promise<void> {
-    const tasks: Array<() => Promise<number>> = [];
-    for (const runtime of runtimes) {
-      for (const node of this.registryStore.getAll()) {
-        if (node.interfaceId !== runtime.interfaceId) continue;
-        for (const channel of node.channels) {
-          if (!this.channelHasValuesParams(channel)) continue;
-          tasks.push(() => this.seedChannel(runtime, channel.address));
-        }
-      }
-    }
+    const tasks = runtimes.flatMap(({ values }) =>
+      values.channelAddresses().map((address) => () => values.seedChannel(address)),
+    );
     const seeded = await runBounded(tasks, SEED_CONCURRENCY);
     if (seeded > 0) {
       this.logger.debug(`seeded ${seeded} initial value(s) from VALUES paramsets`);
     }
-  }
-
-  /** True if the channel advertises at least one VALUES parameter. */
-  private channelHasValuesParams(channel: DeviceNode['channels'][number]): boolean {
-    for (const [, specs] of channel.parameters) {
-      if (specs.VALUES !== undefined) return true;
-    }
-    return false;
-  }
-
-  /**
-   * Read the VALUES paramset of one channel and route each (parameter, rawValue)
-   * pair through the value cache + a `valueReceived` event. Returns the number
-   * of values seeded (0 on any failure — best-effort, never throws).
-   */
-  private async seedChannel(runtime: InterfaceRuntime, channelAddress: string): Promise<number> {
-    let count = 0;
-    try {
-      const values = await runtime.client.getParamset(channelAddress, ParamsetKey.VALUES);
-      const receivedAt = this.now();
-      for (const [parameter, rawValue] of Object.entries(values)) {
-        const dpk = makeDpk(runtime.interfaceId, channelAddress, ParamsetKey.VALUES, parameter);
-        // Only a push can have filled it since the start: it is newer than this answer.
-        if (this.valueCache.get(dpk) !== undefined) continue;
-        this.valueCache.add(dpk, rawValue, receivedAt);
-        await this.bus.publish({
-          type: 'valueReceived',
-          dpk,
-          value: rawValue,
-          receivedAt,
-          origin: 'seed',
-        });
-        count += 1;
-      }
-    } catch {
-      // A channel may not support getParamset(VALUES); skip it, do not abort.
-      return 0;
-    }
-    return count;
   }
 
   /** Fetch (and cache) the JSON-RPC name/room/function details, if credentialed. */
@@ -976,11 +953,68 @@ export class CentralUnit {
     return fresh;
   }
 
+  /** Run one discovery of an interface at a time, in the order they were asked for. */
+  private async discoverInTurn(interfaceId: string, discover: () => Promise<void>): Promise<void> {
+    const runtime = this.runtimes.get(interfaceId);
+    if (runtime === undefined) return;
+    const turn = runtime.discovering.then(discover);
+    runtime.discovering = turn.catch(() => undefined);
+    await turn;
+  }
+
+  /**
+   * The CCU announces devices: a new one, but also every device after each
+   * registration, because we answer its `listDevices` with an empty list.
+   */
+  private async onNewDevices(interfaceId: string, addresses: readonly string[]): Promise<void> {
+    const runtime = this.runtimes.get(interfaceId);
+    if (runtime === undefined) return;
+    for (const address of addresses) runtime.announced.add(address);
+    // Until its devices are known, new and known cannot be told apart.
+    if (runtime.discovered) await this.addAnnounced(runtime);
+  }
+
+  /** Discover the announced devices that are not known; the known ones cost nothing. */
+  private async addAnnounced(runtime: InterfaceRuntime): Promise<void> {
+    await this.discoverInTurn(runtime.interfaceId, async () => {
+      const announced = [...runtime.announced];
+      runtime.announced.clear();
+      const fresh = announced.filter(
+        (address) =>
+          this.registryStore.get(address) === undefined &&
+          this.registryStore.getChannel(address) === undefined,
+      );
+      if (fresh.length === 0) return;
+      const devices = [...new Set(fresh.map(deviceAddressOf))];
+      const isKnown = (address: string): boolean => this.registryStore.get(address) !== undefined;
+      try {
+        const added = devices.filter((address) => !isKnown(address));
+        // A known device with a channel it did not have is updated, not added.
+        for (const address of devices.filter(isKnown)) {
+          await this.reDiscoverDevice(runtime.interfaceId, address);
+        }
+        if (added.length > 0) await this.discoverAddresses(runtime.interfaceId, added, true);
+      } catch (error: unknown) {
+        // Looked at again with the next announcement or registration.
+        for (const address of fresh) runtime.announced.add(address);
+        throw error;
+      }
+    });
+  }
+
+  /** A new device that cannot be read does not hold up the known ones. */
+  private async tryAddAnnounced(runtime: InterfaceRuntime): Promise<void> {
+    try {
+      await this.addAnnounced(runtime);
+    } catch (error: unknown) {
+      this.logger.debug(`new devices of ${runtime.interfaceId} not read: ${String(error)}`);
+    }
+  }
+
   /**
    * Incrementally (re-)discover a set of device addresses on an interface. Used
-   * by `newDevices` / `replaceDevice` / `readdedDevice`. Re-runs the full
-   * interface discovery (idempotent: the caches dedup) and re-emits the touched
-   * nodes.
+   * by `newDevices` / `replaceDevice` / `readdedDevice` / `updateDevice`. Fetches
+   * the paramset descriptions of these devices only, and re-emits their nodes.
    */
   private async discoverAddresses(
     interfaceId: string,
@@ -991,13 +1025,15 @@ export class CentralUnit {
     if (runtime === undefined) return [];
     // The start-time snapshot predates a device that was just paired: re-read it.
     if (publish) await this.refreshDetails();
+    const wanted = new Set(addresses.map((a) => deviceAddressOf(a)));
     const nodes = await discoverInterface({
       source: runtime.client,
       deviceCache: this.deviceCache,
       paramsetCache: this.paramsetCache,
+      only: wanted,
       ...(this.details !== undefined ? { details: this.details } : {}),
     });
-    const wanted = new Set(addresses.map((a) => deviceAddressOf(a)));
+    this.assertNotReleased(runtime);
     const touched = nodes.filter((node) => wanted.has(node.address));
     this.upsertNodes(touched);
     if (publish) {
@@ -1052,8 +1088,17 @@ export class CentralUnit {
     this.scheduler.add({
       name: VALUE_REFRESH_JOB,
       intervalMs: this.valueRefreshMs,
-      run: () => Promise.resolve(),
+      run: () => this.refreshUnread(),
     });
+  }
+
+  /** One slow try, on every connected interface, to read what could not be read. */
+  public async refreshUnread(): Promise<void> {
+    await Promise.all(
+      [...this.runtimes.values()]
+        .filter(({ interfaceId }) => this.recovery?.isRecovering(interfaceId) !== true)
+        .map(({ values }) => values.tryUnread()),
+    );
   }
 
   /**
@@ -1080,13 +1125,25 @@ export class CentralUnit {
 
   /** Ping + liveness probe for one interface. Returns true on a detected loss. */
   private async probeInterface(runtime: InterfaceRuntime): Promise<boolean> {
+    // It answers pings but sends nothing: it restarted and forgot the callback.
+    if (runtime.pingPong.isUnheard()) return true;
+    runtime.pingPong.beginCheck();
     const answers = await this.pingInterface(runtime);
+    if (answers) runtime.pingPong.handleCheckAnswered();
     const callbackAlive = this.connectionState.isCallbackAlive(runtime.interfaceId);
     return !answers || !callbackAlive || runtime.pingPong.isMismatch();
   }
 
-  /** Whether the interface answers a ping right now. */
+  /** Whether the interface answers one of a few pings, each given more time. */
   private async pingInterface(runtime: InterfaceRuntime): Promise<boolean> {
+    for (const timeoutMs of PING_TIMEOUTS_MS) {
+      if (runtime.released) return false;
+      if (await this.pingOnce(runtime, timeoutMs)) return true;
+    }
+    return false;
+  }
+
+  private async pingOnce(runtime: InterfaceRuntime, timeoutMs: number): Promise<boolean> {
     // The token MUST be the exact callerId sent to the CCU: the CCU echoes it
     // back verbatim as the PONG event's value, which the router reconciles
     // against the recorded token. Recording the bare seq while sending
@@ -1094,7 +1151,7 @@ export class CentralUnit {
     const token = `${runtime.interfaceId}#${runtime.pingSeq++}`;
     runtime.pingPong.handleSendPing(token);
     try {
-      return await runtime.client.ping(token);
+      return await runtime.client.ping(token, timeoutMs);
     } catch {
       return false;
     }
@@ -1105,16 +1162,18 @@ export class CentralUnit {
     const { interfaceId } = runtime;
     // Stopped (or started anew) while the loss was being found out.
     if (this.recovery === undefined || this.runtimes.get(interfaceId) !== runtime) return;
-    this.scheduler.pauseAllExcept(CONNECTION_CHECK_JOB);
+    runtime.registered = false;
+    runtime.values.endRetries();
     this.connectionState.setState(interfaceId, ClientState.RECONNECTING, reason);
     await this.recovery.recover(interfaceId);
   }
 
   /** The interface is registered and its values were read: tell it, unless it never was away. */
   private onRestored(interfaceId: string): void {
-    if (this.connectionState.getState(interfaceId) === ClientState.CONNECTED) return;
-    this.connectionState.setState(interfaceId, ClientState.CONNECTED, 'recovered');
-    this.scheduler.resume();
+    if (this.connectionState.getState(interfaceId) !== ClientState.CONNECTED) {
+      this.connectionState.setState(interfaceId, ClientState.CONNECTED, 'recovered');
+    }
+    void this.runtimes.get(interfaceId)?.values.retryUnread();
   }
 
   /** Whether the interface is one of the configured ones. */
@@ -1208,8 +1267,13 @@ export class CentralUnit {
   }
 
   private async registerCallback(runtime: InterfaceRuntime): Promise<void> {
-    runtime.heldBefore = new Map(this.valueCache.entries());
+    runtime.values.registering();
     await runtime.client.initProxy();
+    if (runtime.released) {
+      // Stopped meanwhile: nobody else takes this registration back.
+      await runtime.client.deinitProxy().catch(() => undefined);
+      this.assertNotReleased(runtime);
+    }
     runtime.registered = true;
     runtime.pingPong.reset();
     this.connectionState.recordRegistration(runtime.interfaceId);
@@ -1222,6 +1286,7 @@ export class CentralUnit {
     } catch {
       // ignore: deinit may fail if the CCU forgot us; init below re-establishes.
     }
+    runtime.registered = false;
     // Stopped meanwhile: do not leave a registration behind.
     this.requireRuntime(interfaceId);
     await this.registerCallback(runtime);
@@ -1230,6 +1295,11 @@ export class CentralUnit {
     // re-validates the session it holds before reusing it.
     this.session?.resetBackoff();
     this.session?.markStale();
+  }
+
+  /** What was found out for an earlier start must not reach a later one. */
+  private assertNotReleased(runtime: InterfaceRuntime): void {
+    if (runtime.released) throw new NoConnectionError(`${runtime.interfaceId} is stopped`);
   }
 
   /** The runtime of an interface, or a rejection once the central was stopped. */
@@ -1250,87 +1320,20 @@ export class CentralUnit {
     const runtime = this.requireRuntime(interfaceId);
     if (!runtime.discovered) {
       await this.refreshDetails();
-      const nodes = await this.discoverAll(runtime);
-      for (const { address } of nodes) await this.bus.publish({ type: 'deviceAdded', address });
-      await this.publishCreated(nodes);
+      await this.discoverInTurn(interfaceId, async () => {
+        const nodes = await this.discoverAll(runtime);
+        for (const { address } of nodes) await this.bus.publish({ type: 'deviceAdded', address });
+        await this.publishCreated(nodes);
+      });
     }
 
-    const unread = await this.rereadValues(runtime);
-    if (unread.length === 0) return true;
-    // A fault per value and an interface that is going down look the same from here.
-    if (!(await this.pingInterface(runtime))) {
-      throw new NoConnectionError(`${interfaceId} went away while its values were read`);
-    }
-    for (const { dpk } of unread) await this.giveUpValue(runtime, dpk);
-    return !unread.some(({ readable }) => readable);
-  }
-
-  /**
-   * Re-read every VALUES state of an interface, one call at a time, and publish
-   * each like the read at start: the data points take it, and the facade tells
-   * only what changed. Resolves the values that are not known to be current.
-   */
-  private async rereadValues(runtime: InterfaceRuntime): Promise<UnreadValue[]> {
-    const unread: UnreadValue[] = [];
-    for (const { dpk, readable } of this.stateValuesOf(runtime.interfaceId)) {
-      this.requireRuntime(runtime.interfaceId);
-      if (!readable) {
-        if (this.valueCache.get(dpk) !== undefined) unread.push({ dpk, readable });
-        continue;
-      }
-      const known = this.valueCache.get(dpk);
-      let value: unknown;
-      try {
-        value = await runtime.client.getValue(dpk.channelAddress, dpk.parameter);
-      } catch (error: unknown) {
-        if (isConnectionLoss(error) && !(await this.pingInterface(runtime))) throw error;
-        unread.push({ dpk, readable });
-        continue;
-      }
-      // The CCU pushed this value while it was being read: the push is newer.
-      if (this.valueCache.get(dpk) !== known) continue;
-      const receivedAt = this.now();
-      this.valueCache.add(dpk, value, receivedAt);
-      await this.bus.publish({ type: 'valueReceived', dpk, value, receivedAt, origin: 'seed' });
-    }
-    return unread;
-  }
-
-  /** The VALUES parameters of an interface that are a state; a key press (ACTION) is none. */
-  private stateValuesOf(interfaceId: string): UnreadValue[] {
-    const values: UnreadValue[] = [];
-    for (const node of this.registryStore.getAll()) {
-      if (node.interfaceId !== interfaceId) continue;
-      for (const channel of node.channels) {
-        for (const [parameter, { VALUES: spec }] of channel.parameters) {
-          if (spec === undefined || spec.type === ParameterType.ACTION) continue;
-          const dpk = makeDpk(interfaceId, channel.address, ParamsetKey.VALUES, parameter);
-          values.push({ dpk, readable: spec.readable });
-        }
-      }
-    }
-    return values;
-  }
-
-  /** Forget a value that could not be read again, unless it was pushed since the registration. */
-  private async giveUpValue(runtime: InterfaceRuntime, dpk: DataPointKey): Promise<void> {
-    if (this.valueCache.get(dpk) !== runtime.heldBefore.get(dpkToUniqueId(dpk))) return;
-    this.valueCache.delete(dpk);
-    await this.bus.publish({ type: 'valueUnread', dpk, at: this.now() });
+    await this.tryAddAnnounced(runtime);
+    return runtime.values.reread(() => void this.requireRuntime(interfaceId));
   }
 }
 
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
-}
-
-/** A failure of the way to the CCU, as opposed to a fault the CCU answered with. */
-function isConnectionLoss(error: unknown): boolean {
-  return (
-    error instanceof NoConnectionError ||
-    error instanceof TimeoutError ||
-    error instanceof CircuitBreakerOpenError
-  );
 }
 
 /** Address of the device owning a channel address (`DEV:idx` → `DEV`). */

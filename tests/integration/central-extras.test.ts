@@ -118,14 +118,13 @@ describe('central extras (fake CCU)', () => {
     const { central, events } = build(fakeCcu, { credentials: false });
     await central.start();
 
-    // Push a newDevices callback for the already-known device; discovery is
-    // idempotent and re-emits the touched node.
-    const reg = fakeCcu.lastRegistration!;
-    await fakeCcu.emitNewDevices([{ ADDRESS: 'VCU0000001', TYPE: 'HmIP-SWDO' }]);
-    void reg;
+    fakeCcu.addDevices([{ ADDRESS: 'VCU0000002', TYPE: 'HmIP-SWDO', PARAMSETS: ['MASTER'] }]);
+    await fakeCcu.announceAll();
 
     await waitFor(() => events.some((e) => e.type === 'deviceAdded'));
-    expect(events.some((e) => e.type === 'deviceAdded')).toBe(true);
+    expect(events.filter((e) => e.type === 'deviceAdded')).toEqual([
+      { type: 'deviceAdded', address: 'VCU0000002' },
+    ]);
     await central.stop();
   });
 

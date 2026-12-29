@@ -68,10 +68,14 @@ describe('names re-read from the CCU (fake CCU)', () => {
   });
 
   it('a newDevices push re-reads names first, so a name given after pairing shows', async () => {
-    fakeCcu.setDetailName(DEVICE, 'Named after pairing');
+    const paired = 'VCU0000002';
+    fakeCcu.addDevices([{ ADDRESS: paired, TYPE: 'HmIP-SWDO', PARAMSETS: ['MASTER'] }]);
+    fakeCcu.setDetailName(paired, 'Named after pairing');
 
-    await fakeCcu.emitNewDevices([{ ADDRESS: DEVICE, TYPE: 'HmIP-SWDO' }]);
+    await fakeCcu.emitNewDevices([{ ADDRESS: paired, TYPE: 'HmIP-SWDO' }]);
 
-    await until(() => nameOf(hm, DEVICE) === 'Named after pairing');
+    await until(() =>
+      hm.devices().some((d) => d.address === paired && d.name === 'Named after pairing'),
+    );
   });
 });

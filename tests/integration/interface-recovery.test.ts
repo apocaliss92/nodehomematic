@@ -5,7 +5,13 @@
 import { createServer } from 'node:net';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { FakeCcu } from './fake-ccu/fake-ccu.js';
-import { buildRig, freePort, startInterface, type Rig } from './helpers/recovery-rig.js';
+import {
+  buildRig,
+  freePort,
+  pairDevice,
+  startInterface,
+  type Rig,
+} from './helpers/recovery-rig.js';
 import { Interface } from '../../src/support/constants.js';
 import { ValidationError } from '../../src/support/errors.js';
 import { InMemoryStorageBackend } from '../../src/central/store/storage-backend.js';
@@ -19,8 +25,8 @@ const REPORT_A = { device: 'A1', channel: 1, parameter: 'REPORT' };
 const fakes: FakeCcu[] = [];
 const rigs: Rig[] = [];
 
-async function fakeInterface(address: string, port?: number): Promise<FakeCcu> {
-  const fake = await startInterface(address, port);
+async function fakeInterface(address: string, port?: number, channels?: number): Promise<FakeCcu> {
+  const fake = await startInterface(address, port, channels);
   fakes.push(fake);
   return fake;
 }
@@ -48,6 +54,23 @@ afterEach(async () => {
   }
   for (const fake of fakes.splice(0)) await fake.stop().catch(() => undefined);
 });
+
+/** Lose HmIP-RF, change the world, let it come back; the waits after CONNECTED are held. */
+async function outage(fake: FakeCcu, built: Rig, meanwhile: () => void): Promise<void> {
+  built.waits.hold();
+  built.told.length = 0;
+  fake.dropConnection();
+  const checked = built.central.connectionCheck();
+  await vi.waitFor(() => expect(built.told).toEqual(['HmIP-RF RECONNECTING']));
+  meanwhile();
+  fake.restore();
+  const off = built.hm.on('connection', ({ state }) => {
+    if (state === 'CONNECTED') built.waits.hold();
+  });
+  built.waits.pass();
+  await checked;
+  off();
+}
 
 describe('a start that fails', () => {
   it('frees the callback port, so a new instance starts', async () => {
@@ -216,31 +239,67 @@ describe('interfaces that are lost', () => {
   });
 });
 
-describe('a device the CCU lists as new although it is known', () => {
-  it('keeps its values', async () => {
+describe('devices the CCU announces after a registration', () => {
+  it('are skipped when known: no description is fetched, nothing is told, values stay', async () => {
+    const a = await fakeInterface('A1', 0, 3);
+    const { hm, told } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    const fetched = a.paramsetFetches;
+    const listed = a.callCount('listDevices');
+    await a.announceAll();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(a.paramsetFetches).toBe(fetched);
+    expect(a.callCount('listDevices')).toBe(listed);
+    expect(told).toEqual([]);
+    expect(hm.getValue(STATE_A)).toBe(false);
+  });
+
+  it('are told once when new, however often they are announced', async () => {
+    const a = await fakeInterface('A1', 0, 3);
+    const { hm, told } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    const fetched = a.paramsetFetches;
+    pairDevice(a, 'A2');
+    await Promise.all([a.announceAll(), a.announceAll()]);
+    await vi.waitFor(() => expect(hm.devices()).toHaveLength(2));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(told).toEqual(['added A2']);
+    // Its own MASTER is not fetched, only the channel's VALUES.
+    expect(a.paramsetFetches - fetched).toBe(1);
+  });
+
+  it('do not keep the interface from coming back when a new one cannot be read', async () => {
     const a = await fakeInterface('A1');
     const { hm, told } = rig({ ports: { [HMIP]: a.port } });
     await hm.start();
-    await a.emitNewDevices([{ ADDRESS: 'A1', TYPE: 'TEST-LOCK' }]);
-    await vi.waitFor(() => expect(told).toContain('added A1'));
-    expect(hm.getValue(STATE_A)).toBe(false);
+    a.failParamsetDescriptions('A2:1', true);
+    pairDevice(a, 'A2');
+    await a.announceAll();
+    await vi.waitFor(() => expect(a.paramsetFetches).toBeGreaterThan(1));
+    await expect(hm.refreshInterface('HmIP-RF')).resolves.toBe(true);
+    expect(told).toEqual([]);
+    // It is not lost: the next registration looks at it again.
+    a.failParamsetDescriptions('A2:1', false);
+    await expect(hm.refreshInterface('HmIP-RF')).resolves.toBe(true);
+    expect(told).toContain('added A2');
+  });
+
+  it('are taken in when they are new since the cache was written', async () => {
+    const storage = new InMemoryStorageBackend();
+    const a = await fakeInterface('A1');
+    const ports = { [HMIP]: a.port };
+    const first = rig({ ports, storage });
+    await first.hm.start();
+    await first.hm.stop();
+    pairDevice(a, 'A2');
+    a.onInit(() => void queueMicrotask(() => void a.announceAll()));
+    const second = rig({ ports, storage });
+    await second.hm.start();
+    await vi.waitFor(() => expect(second.hm.devices().map((d) => d.address)).toEqual(['A1', 'A2']));
   });
 });
 
 describe('the values of an interface that was away', () => {
-  /** Lose HmIP-RF, change the world, let it come back. */
-  async function outage(fake: FakeCcu, built: Rig, meanwhile: () => void): Promise<void> {
-    built.waits.hold();
-    built.told.length = 0;
-    fake.dropConnection();
-    const checked = built.central.connectionCheck();
-    await vi.waitFor(() => expect(built.told).toEqual(['HmIP-RF RECONNECTING']));
-    meanwhile();
-    fake.restore();
-    built.waits.pass();
-    await checked;
-  }
-
   it('are told before CONNECTED: a changed one once, an equal one not', async () => {
     const a = await fakeInterface('A1');
     const built = rig({ ports: { [HMIP]: a.port } });
@@ -270,7 +329,7 @@ describe('the values of an interface that was away', () => {
     expect(built.told).toEqual(['HmIP-RF RECONNECTING', 'A1 STATE=false', 'HmIP-RF CONNECTED']);
   });
 
-  it('that only arrive as events are unknown until the next one', async () => {
+  it('that only arrive as events are kept, and told as unconfirmed', async () => {
     const a = await fakeInterface('A1');
     const built = rig({ ports: { [HMIP]: a.port } });
     await built.hm.start();
@@ -279,14 +338,15 @@ describe('the values of an interface that was away', () => {
     await vi.waitFor(() => expect(built.hm.getValue(REPORT_A)).toBe(7));
 
     await outage(a, built, () => undefined);
-    expect(built.hm.getValue(REPORT_A)).toBeNull();
+    expect(built.hm.getValue(REPORT_A)).toBe(7);
     // The key press is an occurrence, not a state: nothing is told about it.
     expect(built.told).toEqual([
       'HmIP-RF RECONNECTING',
-      'A1 REPORT unread',
-      'A1 REPORT=null',
+      'A1 REPORT unconfirmed',
       'HmIP-RF CONNECTED',
     ]);
+    // Nothing failed: there is no way to read it.
+    await expect(built.hm.refreshInterface('HmIP-RF')).resolves.toBe(true);
   });
 
   it('keep what was pushed since the callback was registered, although the read failed', async () => {
@@ -308,11 +368,11 @@ describe('the values of an interface that was away', () => {
   });
 
   it('do not make it CONNECTED when it goes away again while they are read', async () => {
-    const a = await fakeInterface('A1');
+    const a = await fakeInterface('A1', 0, 2);
     const built = rig({ ports: { [HMIP]: a.port } });
     await built.hm.start();
     let losses = 0;
-    a.onGetValue(() => {
+    a.onRead(() => {
       if (losses > 0) return;
       losses += 1;
       a.dropConnection();
@@ -328,6 +388,250 @@ describe('the values of an interface that was away', () => {
     expect(losses).toBe(1);
     expect(a.callCount('init')).toBeGreaterThan(3);
     expect(built.told).toEqual(['HmIP-RF RECONNECTING', 'A1 STATE=true', 'HmIP-RF CONNECTED']);
+  });
+});
+
+describe('reading the values of an interface', () => {
+  it('takes one call per channel, and single reads only where that one faults', async () => {
+    const a = await fakeInterface('A1', 0, 3);
+    const { hm } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    const paramsets = a.callCount('getParamset');
+    await expect(hm.refreshInterface('HmIP-RF')).resolves.toBe(true);
+    expect(a.callCount('getParamset') - paramsets).toBe(3);
+    expect(a.callCount('getValue')).toBe(0);
+
+    a.setValueFault('A1:2', 'STATE', true);
+    a.setStoredValue('A1:2', 'LEVEL', 9);
+    await expect(hm.refreshInterface('HmIP-RF')).resolves.toBe(false);
+    expect(hm.getValue({ device: 'A1', channel: 2, parameter: 'STATE' })).toBeNull();
+    expect(hm.getValue({ device: 'A1', channel: 2, parameter: 'LEVEL' })).toBe(9);
+    expect(a.callCount('getValue')).toBe(2);
+  });
+
+  it('waits for our own circuit breaker: what it refused was not asked', async () => {
+    const a = await fakeInterface('A1', 0, 12);
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    // Never answered, they open the breaker.
+    const unanswered = 5;
+    a.ignoreNextReads(unanswered);
+    built.waits.pass();
+    await expect(built.hm.refreshInterface('HmIP-RF')).resolves.toBe(false);
+    const unread = built.told.filter((line) => line.endsWith('STATE unread'));
+    expect(unread).toHaveLength(unanswered);
+  });
+
+  it('fails the attempt, forgetting nothing, when the breaker never lets a read through', async () => {
+    const a = await fakeInterface('A1', 0, 12);
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    a.ignoreNextReads(1000);
+    a.dropConnection();
+    const checked = built.central.connectionCheck();
+    await vi.waitFor(() => expect(built.told).toEqual(['HmIP-RF RECONNECTING']));
+    a.restore();
+    let attempts = 0;
+    built.central.eventBus.subscribe({
+      type: 'recoveryStageChanged',
+      handler: ({ stage }) => {
+        if (stage !== 'COOLDOWN') return;
+        attempts += 1;
+        built.waits.hold();
+      },
+    });
+    built.waits.pass();
+    await vi.waitFor(() => expect(attempts).toBe(1), { timeout: 5000 });
+    expect(built.told).toEqual(['HmIP-RF RECONNECTING']);
+    expect(built.hm.getValue(STATE_A)).toBe(false);
+    a.ignoreNextReads(0);
+    built.waits.pass();
+    await checked;
+    expect(built.told).toEqual(['HmIP-RF RECONNECTING', 'HmIP-RF CONNECTED']);
+  });
+
+  it('does not forget a value when the interface went away right after the last read', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    a.setValueFault('A1:1', 'LEVEL', true);
+    let reads = 0;
+    // 1 the channel, 2 STATE, 3 LEVEL: the fault of the last one is its last answer.
+    a.onRead(() => {
+      reads += 1;
+      if (reads === 3) a.dropConnection();
+    });
+    await expect(built.hm.refreshInterface('HmIP-RF')).resolves.toBe(false);
+    expect(reads).toBe(3);
+    expect(built.told).toEqual(['HmIP-RF RECONNECTING']);
+    expect(built.hm.getValue({ ...STATE_A, parameter: 'LEVEL' })).toBe(1);
+  });
+});
+
+describe('a value that could not be read', () => {
+  it('is read again after a pause, until it answers', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await outage(a, built, () => a.setValueFault('A1:1', 'STATE', true));
+    expect(built.hm.getValue(STATE_A)).toBeNull();
+
+    built.told.length = 0;
+    a.setValueFault('A1:1', 'STATE', false);
+    built.waits.pass();
+    await vi.waitFor(() => expect(built.told).toEqual(['A1 STATE=false']));
+    const reads = a.callCount('getParamset') + a.callCount('getValue');
+    await built.central.refreshUnread();
+    expect(a.callCount('getParamset') + a.callCount('getValue')).toBe(reads);
+  });
+
+  it('is tried slowly, one at a time, after a bounded number of rounds', async () => {
+    const a = await fakeInterface('A1', 0, 3);
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await outage(a, built, () => {
+      for (const n of [1, 2, 3]) a.setValueFault(`A1:${n}`, 'STATE', true);
+    });
+    await built.central.refreshUnread(); // the quick rounds are not over: left to them
+    const before = a.callCount('getParamset');
+    built.waits.pass();
+    await vi.waitFor(() => expect(a.callCount('getParamset') - before).toBe(5 * 3));
+    await vi.waitFor(async () => {
+      const tried = a.callCount('getParamset');
+      await built.central.refreshUnread();
+      expect(a.callCount('getParamset') - tried).toBe(1);
+    });
+
+    for (const n of [1, 2, 3]) a.setValueFault(`A1:${n}`, 'STATE', false);
+    built.told.length = 0;
+    await built.central.refreshUnread(); // one that answers is followed by the next
+    expect(built.told).toEqual(['A1 STATE=false', 'A1 STATE=false', 'A1 STATE=false']);
+  });
+
+  it('at start is tried again, too', async () => {
+    const a = await fakeInterface('A1');
+    a.setValueFault('A1:1', 'STATE', true);
+    const { hm, waits, told } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    expect(hm.getValue(STATE_A)).toBeNull();
+    a.setValueFault('A1:1', 'STATE', false);
+    waits.pass();
+    await vi.waitFor(() => expect(hm.getValue(STATE_A)).toBe(false));
+    expect([...told].sort()).toEqual(['A1 LEVEL=1', 'A1 STATE=false']);
+  });
+});
+
+describe('a unit that is slow or restarts', () => {
+  it('is not told as lost for a ping without an answer: it is asked again', async () => {
+    const a = await fakeInterface('A1');
+    const { hm, central, told } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    a.ignoreNextPings(2);
+    await central.connectionCheck();
+    expect(told).toEqual([]);
+    a.ignoreNextPings(3);
+    void central.connectionCheck();
+    await vi.waitFor(() => expect(told).toEqual(['HmIP-RF RECONNECTING']));
+  });
+
+  it('is not probed by a second check while the first one waits for an answer', async () => {
+    const a = await fakeInterface('A1');
+    const { hm, central, told } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    a.setSilent(true);
+    const requests = a.requestCount;
+    void central.connectionCheck();
+    await central.connectionCheck();
+    await vi.waitFor(() => expect(told).toEqual(['HmIP-RF RECONNECTING']));
+    expect(a.requestCount - requests).toBe(3);
+  });
+
+  /** Checks with time for the PONG to arrive. */
+  async function check(built: Rig, times: number): Promise<void> {
+    for (let i = 0; i < times; i += 1) {
+      void built.central.connectionCheck();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  }
+
+  it('is told as lost after three missing PONGs once one was seen', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await check(built, 1);
+    a.forgetRegistration();
+    await check(built, 3);
+    expect(built.told).toEqual([]);
+    await check(built, 1);
+    expect(built.told).toEqual(['HmIP-RF RECONNECTING']);
+  });
+
+  it('is not when it never sent a PONG, or sends other events', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    a.mutePongs(true);
+    await built.hm.start();
+    await check(built, 6);
+    a.mutePongs(false);
+    await check(built, 1);
+    a.mutePongs(true);
+    for (let i = 0; i < 3; i += 1) {
+      await check(built, 2);
+      await a.emitEvent('A1:1', 'LEVEL', 1);
+    }
+    expect(built.told).toEqual([]);
+  });
+});
+
+describe('a stop', () => {
+  it('takes the callback back while the values are being read again', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    a.dropConnection();
+    void built.central.connectionCheck();
+    await vi.waitFor(() => expect(built.told).toEqual(['HmIP-RF RECONNECTING']));
+    let stopped: Promise<void> | undefined;
+    a.onRead(() => (stopped ??= built.hm.stop()));
+    a.restore();
+    built.waits.pass();
+    await vi.waitFor(() => expect(stopped).toBeDefined());
+    await stopped;
+    expect(a.lastRegistration).toBeUndefined();
+  });
+
+  it('does not ask an interface that is away', async () => {
+    const a = await fakeInterface('A1');
+    const { hm, central, told } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    a.setSilent(true);
+    void central.connectionCheck();
+    await vi.waitFor(() => expect(told).toEqual(['HmIP-RF RECONNECTING']));
+    const requests = a.requestCount;
+    await hm.stop();
+    expect(a.requestCount).toBe(requests);
+  });
+
+  it('between taking the callback back and registering it again registers nothing', async () => {
+    const a = await fakeInterface('A1');
+    const { hm } = rig({ ports: { [HMIP]: a.port } });
+    await hm.start();
+    let stopped: Promise<void> | undefined;
+    a.onDeinit(() => (stopped ??= hm.stop()));
+    await expect(hm.refreshInterface('HmIP-RF')).resolves.toBe(false);
+    await stopped;
+    expect(a.registrationCount).toBe(1);
+  });
+
+  it('while the callback is being registered takes it back', async () => {
+    const a = await fakeInterface('A1');
+    const { hm } = rig({ ports: { [HMIP]: a.port } });
+    let stopped: Promise<void> | undefined;
+    a.onInit(() => (stopped ??= hm.stop()));
+    await expect(hm.start()).rejects.toThrow(/stopped/);
+    await stopped;
+    await vi.waitFor(() => expect(a.lastDeregistration).toBeDefined());
+    expect(a.lastRegistration).toBeUndefined();
   });
 });
 
@@ -374,12 +678,12 @@ describe('refreshInterface', () => {
     a.setStoredValue('A1:1', 'STATE', true);
     a.restart(); // the CCU forgot the callback
     const pings = a.callCount('ping');
-    const reads = a.callCount('getValue');
+    const reads = a.callCount('getParamset');
 
     const answers = await Promise.all([1, 2, 3].map(() => hm.refreshInterface('HmIP-RF')));
     expect(answers).toEqual([true, true, true]);
     expect(a.callCount('ping') - pings).toBe(1);
-    expect(a.callCount('getValue') - reads).toBe(2);
+    expect(a.callCount('getParamset') - reads).toBe(1);
     expect(a.lastRegistration?.interfaceId).toBe('TestCCU-HmIP-RF');
     expect(told).toEqual(['A1 STATE=true']);
   });

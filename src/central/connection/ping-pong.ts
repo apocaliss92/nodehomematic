@@ -13,6 +13,8 @@
 
 /** Default mismatch threshold before {@link PingPongTracker.isMismatch}. */
 export const DEFAULT_PING_PONG_MISMATCH_COUNT = 15;
+/** Answered pings without any event since, after which {@link PingPongTracker.isUnheard}. */
+export const UNHEARD_PING_COUNT = 3;
 /** Default TTL (ms) after which a pending ping / unknown pong is pruned. */
 export const DEFAULT_PING_PONG_TTL_MS = 300_000;
 /** Default retry window (ms) for reconciling an unexpected pong. */
@@ -45,6 +47,12 @@ export class PingPongTracker {
   private readonly pending = new Map<string, number>();
   /** token → time the unexpected pong arrived. */
   private readonly unknown = new Map<string, number>();
+  /** The CCU sent one of our PONGs since the last {@link reset}: it does send them. */
+  private pongSeen = false;
+  /** Checks the CCU answered since the last event of any kind. */
+  private unheard = 0;
+  /** An event arrived since the last check began. */
+  private heard = false;
 
   public constructor(options: PingPongTrackerOptions = {}) {
     this.mismatchThreshold = options.mismatchThreshold ?? DEFAULT_PING_PONG_MISMATCH_COUNT;
@@ -65,8 +73,34 @@ export class PingPongTracker {
     this.enforceMaxSize(this.pending);
   }
 
+  /** A check begins: its PONG may arrive before the ping itself is answered. */
+  public beginCheck(): void {
+    this.heard = false;
+  }
+
+  /** The CCU answered the check begun last; counts unless something arrived since. */
+  public handleCheckAnswered(): void {
+    if (!this.heard) this.unheard += 1;
+  }
+
+  /** An event of any kind arrived: the CCU still has our callback. */
+  public handleEvent(): void {
+    this.heard = true;
+    this.unheard = 0;
+  }
+
+  /**
+   * True when the CCU, which sent our PONGs before, answered the last
+   * {@link UNHEARD_PING_COUNT} checks but sent nothing at all: it restarted and
+   * forgot the callback. A CCU that is merely late sends its other events first.
+   */
+  public isUnheard(): boolean {
+    return this.pongSeen && this.unheard >= UNHEARD_PING_COUNT;
+  }
+
   /** Record a received PONG carrying `token`. */
   public handleReceivedPong(token: string): void {
+    this.pongSeen = true;
     // Matched a ping we were waiting for → reconciled.
     if (this.pending.delete(token)) {
       return;
@@ -110,6 +144,8 @@ export class PingPongTracker {
   public reset(): void {
     this.pending.clear();
     this.unknown.clear();
+    this.pongSeen = false;
+    this.unheard = 0;
   }
 
   /** Drop the oldest insertion-order entries until the map fits `maxSize`. */
