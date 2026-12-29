@@ -96,6 +96,8 @@ export class InterfaceValues {
   /** The quick rounds are over: {@link tryUnread} takes what is left. */
   private slow = false;
   private trying = false;
+  /** How often each device was removed: an answer asked for before that is not of the present one. */
+  private readonly removals = new Map<string, number>();
 
   public constructor(private readonly options: InterfaceValuesOptions) {}
 
@@ -115,6 +117,17 @@ export class InterfaceValues {
   public stop(): void {
     this.endRetries();
     this.stopped.abort();
+  }
+
+  /** The device is gone; one added at its address later is read like a new one. */
+  public forgetDevice(deviceAddress: string): void {
+    this.removals.set(deviceAddress, (this.removals.get(deviceAddress) ?? 0) + 1);
+    this.options.valueCache.deleteDevice(this.options.interfaceId, deviceAddress);
+    const prefix = `${this.options.interfaceId}:${deviceAddress}:`.toLowerCase();
+    this.heldBefore = new Map([...this.heldBefore].filter(([id]) => !id.startsWith(prefix)));
+    for (const address of [...this.unread.keys()]) {
+      if (deviceOf(address) === deviceAddress) this.unread.delete(address);
+    }
   }
 
   // --- first read -----------------------------------------------------------
@@ -177,10 +190,11 @@ export class InterfaceValues {
     return values.filter((dpk) => this.options.valueCache.get(dpk) === undefined);
   }
 
-  /** Put a channel at the end of those to try again, or drop it when nothing is left. */
+  /** Put a channel at the end of those to try again, or drop it when nothing is left or it is gone. */
   private queue(address: string, values: readonly DataPointKey[]): void {
     this.unread.delete(address);
-    if (values.length > 0) this.unread.set(address, { address, values });
+    const isListed = this.options.registry.getChannel(address) !== undefined;
+    if (values.length > 0 && isListed) this.unread.set(address, { address, values });
   }
 
   // --- after a registration -------------------------------------------------
@@ -353,14 +367,20 @@ export class InterfaceValues {
     );
   }
 
-  /** One read call; rejects only when the interface does not answer a ping either. */
+  /**
+   * One read call; rejects only when the interface does not answer a ping either.
+   * An answer for a device removed meanwhile counts as `refused`.
+   */
   private async ask<T>(
     address: string,
     silence: Silence,
     call: (timeoutMs: number) => Promise<T>,
   ): Promise<ReadOutcome<T>> {
+    const removals = this.removals.get(deviceOf(address));
     try {
-      return { outcome: 'answered', value: await call(silence.timeoutMs) };
+      const value = await call(silence.timeoutMs);
+      if (this.removals.get(deviceOf(address)) !== removals) return { outcome: 'refused' };
+      return { outcome: 'answered', value };
     } catch (error: unknown) {
       if (!(error instanceof NoConnectionError || error instanceof TimeoutError)) {
         return { outcome: 'refused' };

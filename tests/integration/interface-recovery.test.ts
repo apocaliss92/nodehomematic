@@ -458,6 +458,84 @@ describe('the values of an interface that was away', () => {
   });
 });
 
+describe('a device that is removed and added again', () => {
+  async function removed(fake: FakeCcu, built: Rig): Promise<void> {
+    built.told.length = 0;
+    await fake.emitDevices('deleteDevices', ['A1', 'A1:1']);
+    await vi.waitFor(() => expect(built.hm.devices()).toEqual([]));
+  }
+
+  it('is read like a new one, although the value was known before', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    expect(built.hm.getValue(STATE_A)).toBe(false);
+    await removed(a, built);
+    a.setStoredValue('A1:1', 'STATE', true);
+    await a.emitDevices('readdedDevice', ['A1']);
+    await vi.waitFor(() => expect(built.told).toContain('A1 LEVEL=1'));
+    expect(built.hm.getValue(STATE_A)).toBe(true);
+    expect(built.told).toEqual(['added A1', 'A1 STATE=true', 'A1 LEVEL=1']);
+  });
+
+  it('is read again when the CCU only says that it was added again', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    a.setStoredValue('A1:1', 'STATE', true);
+    await a.emitDevices('readdedDevice', ['A1']);
+    await vi.waitFor(() => expect(built.hm.getValue(STATE_A)).toBe(true));
+  });
+
+  it('knows nothing of a value the CCU only sends, and tells the next one as new', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    await vi.waitFor(() => expect(built.hm.getValue(REPORT_A)).toBe(7));
+    await built.hm.refreshInterface('HmIP-RF');
+    expect(built.told).toContain('A1 REPORT unconfirmed');
+    await removed(a, built);
+    await a.emitDevices('readdedDevice', ['A1']);
+    await vi.waitFor(() => expect(built.told).toContain('A1 LEVEL=1'));
+    expect(built.hm.getValue(REPORT_A)).toBeNull();
+    // Nothing held from before: there is nothing to put in doubt.
+    built.told.length = 0;
+    await built.hm.refreshInterface('HmIP-RF');
+    expect(built.told).toEqual([]);
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    expect(built.told).toEqual(['A1 REPORT=7']);
+  });
+
+  it('confirms nothing that was put in doubt before it was removed', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    await vi.waitFor(() => expect(built.hm.getValue(REPORT_A)).toBe(7));
+    await built.hm.refreshInterface('HmIP-RF');
+    await removed(a, built);
+    // The new one speaks before it is listed: that is what it starts with.
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    await a.emitNewDevices([{ ADDRESS: 'A1', TYPE: 'TEST-LOCK' }]);
+    await vi.waitFor(() => expect(built.told).toContain('A1 LEVEL=1'));
+    expect(built.hm.getValue(REPORT_A)).toBe(7);
+    built.told.length = 0;
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    expect(built.told).toEqual([]);
+  });
+
+  it('is not asked for what could not be read before it was removed', async () => {
+    const a = await fakeInterface('A1');
+    a.setValueFault('A1:1', 'STATE', true);
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    expect(built.central.unreadValues()).toHaveLength(2);
+    await removed(a, built);
+    expect(built.central.unreadValues()).toEqual([]);
+  });
+});
+
 describe('reading the values of an interface', () => {
   it('takes one call per channel, and single reads only where that one faults', async () => {
     const a = await fakeInterface('A1', 0, 3);

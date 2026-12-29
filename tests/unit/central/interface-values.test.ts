@@ -106,3 +106,70 @@ describe('InterfaceValues trying again slowly', () => {
     expect(values.unreadValues().every(({ parameter }) => parameter === 'BROKEN')).toBe(true);
   });
 });
+
+describe('InterfaceValues of a device that is removed while it is read', () => {
+  it.each(['removed', 'added again'])('drops the late answer (%s)', async (then) => {
+    const registry = new DeviceRegistry();
+    registry.upsert(device('A', 1));
+    const valueCache = new ValueCache();
+    const answers: Array<(value: Record<string, unknown>) => void> = [];
+    const values = new InterfaceValues({
+      interfaceId: INTERFACE_ID,
+      client: {
+        getParamset: () => new Promise((resolve) => answers.push(resolve)),
+        getValue: () => Promise.reject(new Error('not expected')),
+      },
+      registry,
+      valueCache,
+      eventBus: new EventBus(),
+      now: () => 0,
+      sleep: () => new Promise(() => undefined),
+      answers: () => Promise.resolve(true),
+    });
+    const held = () => [...valueCache.entries()].map(([, { value }]) => value);
+    const early = Promise.all(values.seedTasks().map((task) => task()));
+    registry.removeDevice('A');
+    values.forgetDevice('A');
+    if (then === 'added again') registry.upsert(device('A', 1));
+    answers[0]?.({ STATE: false });
+    await early;
+    expect(held()).toEqual([]);
+    expect(values.unreadValues()).toHaveLength(then === 'removed' ? 0 : 1);
+    if (then === 'removed') return;
+    const late = values.readNew(new Set(['A']));
+    answers[1]?.({ STATE: true });
+    await late;
+    expect(held()).toEqual([true]);
+    expect(values.unreadValues()).toEqual([]);
+  });
+});
+
+describe('InterfaceValues of a device added again while the interface is registered', () => {
+  it('goes on asking for what the new one did not give', async () => {
+    const registry = new DeviceRegistry();
+    registry.upsert(device('A', 1));
+    let refusing = false;
+    const refuse = () => Promise.reject(new Error('fault'));
+    const values = new InterfaceValues({
+      interfaceId: INTERFACE_ID,
+      client: {
+        getParamset: () => (refusing ? refuse() : Promise.resolve({ STATE: false })),
+        getValue: refuse,
+      },
+      registry,
+      valueCache: new ValueCache(),
+      eventBus: new EventBus(),
+      now: () => 0,
+      sleep: () => Promise.resolve(),
+      answers: () => Promise.resolve(true),
+    });
+    for (const task of values.seedTasks()) await task();
+    values.registering();
+    registry.removeDevice('A');
+    values.forgetDevice('A');
+    registry.upsert(device('A', 1));
+    refusing = true;
+    await values.reread(() => undefined);
+    expect(values.unreadValues()).toHaveLength(1);
+  });
+});

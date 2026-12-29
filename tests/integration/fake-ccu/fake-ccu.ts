@@ -746,6 +746,18 @@ export class FakeCcu {
     await postTo(reg.callbackUrl, body);
   }
 
+  /** Simulate a CCU push of `deleteDevices` or `readdedDevice` for these addresses. */
+  public async emitDevices(
+    method: 'deleteDevices' | 'readdedDevice',
+    addresses: readonly string[],
+  ): Promise<void> {
+    const reg = this.registration;
+    if (reg === undefined) {
+      throw new Error('emitDevices called before a callback URL was registered via init()');
+    }
+    await postTo(reg.callbackUrl, serializeMethodCall(method, [reg.interfaceId, [...addresses]]));
+  }
+
   /**
    * Schedule the asynchronous PONG push a real CCU sends in response to a
    * `ping(callerId)`: the callerId is echoed back verbatim as a CENTRAL/PONG

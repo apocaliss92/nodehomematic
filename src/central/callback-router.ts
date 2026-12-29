@@ -28,6 +28,8 @@ export interface RouterHooks {
   onNewDevices(interfaceId: string, addresses: readonly string[]): Promise<void>;
   /** Re-discover a single device whose description changed (`updateDevice`). */
   onUpdateDevice(interfaceId: string, address: string): Promise<void>;
+  /** A device is gone: nothing held of it is true for one that comes at this address. */
+  onDeviceRemoved(interfaceId: string, deviceAddress: string): void;
   /** Re-discover after a `replaceDevice`/`readdedDevice` (old removed, new added). */
   onReaddDevices(interfaceId: string, addresses: readonly string[]): Promise<void>;
 }
@@ -161,13 +163,18 @@ export class CallbackRouter {
     interfaceId: string,
     addresses: readonly string[],
   ): Promise<void> {
-    for (const address of addresses) {
-      // The CCU may delete channels or whole devices; resolve to the owning
-      // device so the registry drops the full node.
-      const deviceAddress = this.registry.get(address) ? address : deviceAddressOf(address);
-      this.registry.removeDevice(deviceAddress);
-      await this.eventBus.publish({ type: 'deviceRemoved', address: deviceAddress });
-    }
+    for (const address of addresses) await this.removeDevice(interfaceId, address);
+  }
+
+  /**
+   * The CCU may delete channels or whole devices; resolve to the owning device so
+   * the registry drops the full node.
+   */
+  private async removeDevice(interfaceId: string, address: string): Promise<void> {
+    const deviceAddress = this.registry.get(address) ? address : deviceAddressOf(address);
+    this.registry.removeDevice(deviceAddress);
+    this.hooks.onDeviceRemoved(interfaceId, deviceAddress);
+    await this.eventBus.publish({ type: 'deviceRemoved', address: deviceAddress });
   }
 
   private async routeReadd(
@@ -175,11 +182,7 @@ export class CallbackRouter {
     removed: readonly string[],
     added: readonly string[],
   ): Promise<void> {
-    for (const address of removed) {
-      const deviceAddress = this.registry.get(address) ? address : deviceAddressOf(address);
-      this.registry.removeDevice(deviceAddress);
-      await this.eventBus.publish({ type: 'deviceRemoved', address: deviceAddress });
-    }
+    for (const address of removed) await this.removeDevice(interfaceId, address);
     await this.hooks.onReaddDevices(interfaceId, added);
   }
 }

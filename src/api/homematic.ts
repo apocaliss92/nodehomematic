@@ -1516,7 +1516,7 @@ export class Homematic {
       this.#removeDevice(address);
       const device = buildDevice(node);
       this.#indexDevice(device);
-      // A re-added device keeps what is known; a new one may have sent a value already.
+      // It may have sent a value already.
       this.#backfillSeededValues(device.allDataPoints());
     }
     this.#rebuildCustomEntities();
@@ -1546,6 +1546,9 @@ export class Homematic {
   }
 
   #onDeviceRemoved(address: string): void {
+    for (const dp of this.#devicesByAddress.get(address)?.allDataPoints() ?? []) {
+      this.#toldUnread.delete(dp.id);
+    }
     this.#removeDevice(address);
     this.#rebuildCustomEntities();
     this.#emitter.emit('deviceRemoved', { device: address });

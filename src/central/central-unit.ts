@@ -841,6 +841,7 @@ export class CentralUnit {
         onNewDevices: (id, addresses) => this.onNewDevices(id, addresses),
         onUpdateDevice: (id, address) =>
           this.discoverInTurn(id, () => this.reDiscoverDevice(id, address)),
+        onDeviceRemoved: (id, address) => this.runtimes.get(id)?.values.forgetDevice(address),
         onReaddDevices: async (id, addresses) => {
           await this.discoverInTurn(id, async () => {
             await this.discoverAddresses(id, addresses, true);

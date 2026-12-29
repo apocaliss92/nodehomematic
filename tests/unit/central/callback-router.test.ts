@@ -53,6 +53,7 @@ interface Harness {
   readonly pingPong: PingPongTracker;
   readonly onNewDevices: ReturnType<typeof vi.fn>;
   readonly onUpdateDevice: ReturnType<typeof vi.fn>;
+  readonly onDeviceRemoved: ReturnType<typeof vi.fn>;
   readonly onReaddDevices: ReturnType<typeof vi.fn>;
 }
 
@@ -74,6 +75,7 @@ function buildHarness(): Harness {
   const pingPong = new PingPongTracker({ now: () => 1000 });
   const onNewDevices = vi.fn(() => Promise.resolve());
   const onUpdateDevice = vi.fn(() => Promise.resolve());
+  const onDeviceRemoved = vi.fn();
   const onReaddDevices = vi.fn(() => Promise.resolve());
   const router = new CallbackRouter({
     eventBus: bus,
@@ -82,7 +84,7 @@ function buildHarness(): Harness {
     connectionState: state,
     pingPongFor: () => pingPong,
     now: () => 5000,
-    hooks: { onNewDevices, onUpdateDevice, onReaddDevices },
+    hooks: { onNewDevices, onUpdateDevice, onDeviceRemoved, onReaddDevices },
   });
   return {
     router,
@@ -94,6 +96,7 @@ function buildHarness(): Harness {
     pingPong,
     onNewDevices,
     onUpdateDevice,
+    onDeviceRemoved,
     onReaddDevices,
   };
 }
@@ -225,6 +228,7 @@ describe('CallbackRouter', () => {
       newAddress: 'NEW',
     });
     expect(h.registry.get('OLD')).toBeUndefined();
+    expect(h.onDeviceRemoved).toHaveBeenCalledWith(INTERFACE_ID, 'OLD');
     expect(h.onReaddDevices).toHaveBeenCalledWith(INTERFACE_ID, ['NEW']);
   });
 

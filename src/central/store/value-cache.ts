@@ -52,6 +52,12 @@ export class ValueCache {
     this.store.delete(dpkToUniqueId(dpk));
   }
 
+  /** Drop every value of a device. */
+  public deleteDevice(interfaceId: string, deviceAddress: string): void {
+    const prefix = `${interfaceId}:${deviceAddress}:`.toLowerCase();
+    for (const id of [...this.store.keys()]) if (id.startsWith(prefix)) this.store.delete(id);
+  }
+
   /** Remove all cached values. */
   public clear(): void {
     this.store.clear();

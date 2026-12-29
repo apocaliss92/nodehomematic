@@ -34,6 +34,7 @@
 - An outage of more than 3 minutes is not followed by a second, false one.
 - An interface missing from the description cache is discovered at the next start.
 - The value read at start no longer replaces a newer one pushed meanwhile, and a device the CCU lists again keeps its values.
+- A device that is removed and added again is read like a new one. It used to keep the values from before without a word.
 
 ## [0.11.1] - 2026-12-28
 
