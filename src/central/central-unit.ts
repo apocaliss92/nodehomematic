@@ -192,10 +192,10 @@ const NOOP_LOGGER: CentralLogger = {
 const DEVICE_CACHE_FILE = 'device_descriptions';
 const PARAMSET_CACHE_FILE = 'paramset_descriptions';
 
-/** Per-interface runtime bundle the central wires together. */
 /** What a check found out; `unsure`: it answers, but whether its events arrive is not known. */
 type InterfaceHealth = 'up' | 'lost' | 'unsure';
 
+/** Per-interface runtime bundle the central wires together. */
 interface InterfaceRuntime {
   readonly iface: Interface;
   readonly interfaceId: string;
