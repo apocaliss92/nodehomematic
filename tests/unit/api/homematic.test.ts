@@ -604,6 +604,7 @@ describe('Homematic facade — getConfig strictness', () => {
       getParamsetSpec: () => undefined,
       getHubFetcher: () => undefined,
       connections: () => [],
+      unreadValues: () => [],
       readParamset: (_i: string, ch: string) => {
         readCalls.push(ch);
         return Promise.resolve({});

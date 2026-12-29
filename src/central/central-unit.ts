@@ -104,6 +104,8 @@ export interface CentralTimings {
   readonly connectionCheckMs?: number;
   /** Cadence of the slow tries to read what could not be read, in ms (prod: 60000). */
   readonly valueRefreshMs?: number;
+  /** How long a stop waits for a registration that is under way, in ms (prod: 5000). */
+  readonly stopWaitMs?: number;
 }
 
 /** Construction options for {@link CentralUnit}. */
@@ -166,6 +168,12 @@ const TCP_CHECK_TIMEOUT_MS = 2_000;
  * be closed under one. Together as long as a single call may take.
  */
 const PING_TIMEOUTS_MS = [10_000, 20_000, 30_000] as const;
+/** How long a stop waits for a registration that is under way. */
+const DEFAULT_STOP_WAIT_MS = 5_000;
+/** How long a stop waits for an interface to take the callback back. */
+const DEINIT_TIMEOUT_MS = 10_000;
+/** The same for a lost one, which most likely does not answer. */
+const LOST_DEINIT_TIMEOUT_MS = 2_000;
 /** Max concurrent getParamset(VALUES) calls during initial-value seeding. */
 const SEED_CONCURRENCY = 8;
 const NOOP_LOGGER: CentralLogger = {
@@ -193,8 +201,10 @@ interface InterfaceRuntime {
   discovering: Promise<unknown>;
   /** The central let go of it: whatever is still under way must not register it. */
   released: boolean;
-  /** The CCU accepted our callback, and the interface was not lost since. */
-  registered: boolean;
+  /** Our callback on the CCU; `lost`: it had it, but the interface went away since. */
+  registration: 'none' | 'held' | 'lost';
+  /** The latest registration under way; settles, never rejects. */
+  registering: Promise<void>;
   /** Its devices are in the registry (discovered, or from the cache). */
   discovered: boolean;
   /** A connection-check probe is under way. */
@@ -231,6 +241,7 @@ export class CentralUnit {
   private readonly now: () => number;
   private readonly connectionCheckMs: number;
   private readonly valueRefreshMs: number;
+  private readonly stopWaitMs: number;
   private readonly recoverySleep: RecoverySleep;
   private readonly tcpProbe: (interfaceId: string) => Promise<boolean>;
   private readonly fetchInitialValues: boolean;
@@ -261,6 +272,9 @@ export class CentralUnit {
   private run = 0;
   /** The latest start; a following one waits until it is unwound. */
   private starting: Promise<void> = Promise.resolve();
+  /** The latest stop; a following start waits for it. */
+  private stopping: Promise<void> = Promise.resolve();
+  private releasing: Promise<void> | undefined;
 
   public constructor(private readonly options: CentralUnitOptions) {
     this.centralName = options.centralName;
@@ -273,6 +287,7 @@ export class CentralUnit {
     this.now = options.now ?? Date.now;
     this.connectionCheckMs = options.timings?.connectionCheckMs ?? DEFAULT_CONNECTION_CHECK_MS;
     this.valueRefreshMs = options.timings?.valueRefreshMs ?? DEFAULT_VALUE_REFRESH_MS;
+    this.stopWaitMs = options.timings?.stopWaitMs ?? DEFAULT_STOP_WAIT_MS;
     this.recoverySleep = options.recoverySleep ?? abortableSleep;
     this.tcpProbe = options.tcpProbe ?? ((id) => this.defaultTcpCheck(id));
     this.fetchInitialValues = options.fetchInitialValues ?? true;
@@ -541,6 +556,7 @@ export class CentralUnit {
   private async startRun(run: number, previous: Promise<void>): Promise<void> {
     // An earlier start that was stopped half-way still holds the callback port.
     await previous.catch(() => undefined);
+    await this.stopping;
     try {
       const silent = await this.open(run);
       await this.bus.publish({ type: 'ready' });
@@ -567,10 +583,14 @@ export class CentralUnit {
 
     const runtimes = [...this.runtimes.values()];
     const failures = new Map<InterfaceRuntime, Error>();
+    let tell = (): void => undefined;
+    const up = new Promise<'another is up'>((resolve) => {
+      tell = () => resolve('another is up');
+    });
     await Promise.all(
       runtimes.map(async (runtime) => {
         try {
-          await this.connectInterface(runtime);
+          await this.connectInterface(runtime, { up, tell });
         } catch (error: unknown) {
           failures.set(runtime, toError(error));
         }
@@ -582,15 +602,15 @@ export class CentralUnit {
     await this.runFullDiscovery(runtimes, failures);
     this.assertCurrent(run);
 
-    const up = runtimes.filter((runtime) => !failures.has(runtime));
+    const connected = runtimes.filter((runtime) => !failures.has(runtime));
     const [firstFailure] = failures.values();
-    if (up.length === 0 && firstFailure !== undefined) throw firstFailure;
+    if (connected.length === 0 && firstFailure !== undefined) throw firstFailure;
 
-    await Promise.all(up.map((runtime) => this.tryAddAnnounced(runtime)));
-    if (this.fetchInitialValues) await this.seedInitialValues(up);
+    await Promise.all(connected.map((runtime) => this.tryAddAnnounced(runtime)));
+    if (this.fetchInitialValues) await this.seedInitialValues(connected);
     this.assertCurrent(run);
 
-    for (const runtime of up) {
+    for (const runtime of connected) {
       this.connectionState.setState(runtime.interfaceId, ClientState.CONNECTED);
     }
     this.registerSchedulerJobs();
@@ -610,6 +630,12 @@ export class CentralUnit {
 
     this.scheduler.stop();
     this.recovery?.stop();
+    const stopping = this.saveAndRelease();
+    this.stopping = stopping.catch(() => undefined);
+    await stopping;
+  }
+
+  private async saveAndRelease(): Promise<void> {
     try {
       await this.saveCaches();
     } finally {
@@ -618,29 +644,43 @@ export class CentralUnit {
     }
   }
 
+  /** Close everything a start opened; a stop and the start it overtook share the run. */
+  private release(): Promise<void> {
+    this.releasing ??= this.releaseAll().finally(() => {
+      this.releasing = undefined;
+    });
+    return this.releasing;
+  }
+
+  /**
+   * Take the callback back, first waiting (not for ever) for a registration that
+   * is under way: nobody could take that one back later without risking the
+   * registration of a newer start.
+   */
+  private async deregister(runtime: InterfaceRuntime): Promise<void> {
+    runtime.released = true;
+    runtime.values.stop();
+    this.connectionState.setState(runtime.interfaceId, ClientState.DISCONNECTED);
+    await within(runtime.registering, this.stopWaitMs);
+    if (runtime.registration === 'none') return;
+    try {
+      await runtime.client.deinitProxy(
+        runtime.registration === 'held' ? DEINIT_TIMEOUT_MS : LOST_DEINIT_TIMEOUT_MS,
+      );
+    } catch {
+      // best-effort teardown
+    }
+  }
+
   /**
    * Close everything a start opened, however far it got. Values and devices go
    * too: a later start must not serve what was read before it.
    */
-  private async release(): Promise<void> {
+  private async releaseAll(): Promise<void> {
     this.scheduler.stop();
     this.recovery?.stop();
 
-    const runtimes = [...this.runtimes.values()];
-    await Promise.all(
-      runtimes.map(async (runtime) => {
-        runtime.released = true;
-        runtime.values.stop();
-        this.connectionState.setState(runtime.interfaceId, ClientState.DISCONNECTED);
-        // One that was lost and not registered since has nothing to take back, and may only wait.
-        if (!runtime.registered) return;
-        try {
-          await runtime.client.deinitProxy();
-        } catch {
-          // best-effort teardown
-        }
-      }),
-    );
+    await Promise.all([...this.runtimes.values()].map((runtime) => this.deregister(runtime)));
 
     try {
       await this.session?.logout();
@@ -731,7 +771,8 @@ export class CentralUnit {
         announced: new Set(),
         discovering: Promise.resolve(),
         released: false,
-        registered: false,
+        registration: 'none',
+        registering: Promise.resolve(),
         discovered: false,
         probing: false,
         refreshing: undefined,
@@ -787,10 +828,12 @@ export class CentralUnit {
         onNewDevices: (id, addresses) => this.onNewDevices(id, addresses),
         onUpdateDevice: (id, address) =>
           this.discoverInTurn(id, () => this.reDiscoverDevice(id, address)),
-        onReaddDevices: (id, addresses) =>
-          this.discoverInTurn(id, async () => {
+        onReaddDevices: async (id, addresses) => {
+          await this.discoverInTurn(id, async () => {
             await this.discoverAddresses(id, addresses, true);
-          }),
+          });
+          await this.readNew(id, addresses);
+        },
       },
     });
   }
@@ -920,9 +963,7 @@ export class CentralUnit {
    * the CCU with hundreds of simultaneous calls.
    */
   private async seedInitialValues(runtimes: readonly InterfaceRuntime[]): Promise<void> {
-    const tasks = runtimes.flatMap(({ values }) =>
-      values.channelAddresses().map((address) => () => values.seedChannel(address)),
-    );
+    const tasks = runtimes.flatMap(({ values }) => values.seedTasks());
     const seeded = await runBounded(tasks, SEED_CONCURRENCY);
     if (seeded > 0) {
       this.logger.debug(`seeded ${seeded} initial value(s) from VALUES paramsets`);
@@ -971,11 +1012,21 @@ export class CentralUnit {
     if (runtime === undefined) return;
     for (const address of addresses) runtime.announced.add(address);
     // Until its devices are known, new and known cannot be told apart.
-    if (runtime.discovered) await this.addAnnounced(runtime);
+    if (!runtime.discovered) return;
+    await this.readNew(interfaceId, await this.addAnnounced(runtime));
   }
 
-  /** Discover the announced devices that are not known; the known ones cost nothing. */
-  private async addAnnounced(runtime: InterfaceRuntime): Promise<void> {
+  /** Read devices that came while the interface is up; one that is not reads all when it is back. */
+  private async readNew(interfaceId: string, addresses: readonly string[]): Promise<void> {
+    const runtime = this.runtimes.get(interfaceId);
+    if (runtime === undefined || addresses.length === 0 || !this.fetchInitialValues) return;
+    if (this.connectionState.getState(interfaceId) !== ClientState.CONNECTED) return;
+    await runtime.values.readNew(new Set(addresses.map(deviceAddressOf)));
+  }
+
+  /** Discover the announced devices that are not known, and resolve them; the known cost nothing. */
+  private async addAnnounced(runtime: InterfaceRuntime): Promise<readonly string[]> {
+    let added: readonly string[] = [];
     await this.discoverInTurn(runtime.interfaceId, async () => {
       const announced = [...runtime.announced];
       runtime.announced.clear();
@@ -988,18 +1039,21 @@ export class CentralUnit {
       const devices = [...new Set(fresh.map(deviceAddressOf))];
       const isKnown = (address: string): boolean => this.registryStore.get(address) !== undefined;
       try {
-        const added = devices.filter((address) => !isKnown(address));
+        const unknown = devices.filter((address) => !isKnown(address));
         // A known device with a channel it did not have is updated, not added.
         for (const address of devices.filter(isKnown)) {
           await this.reDiscoverDevice(runtime.interfaceId, address);
         }
-        if (added.length > 0) await this.discoverAddresses(runtime.interfaceId, added, true);
+        if (unknown.length === 0) return;
+        const nodes = await this.discoverAddresses(runtime.interfaceId, unknown, true);
+        added = nodes.map(({ address }) => address);
       } catch (error: unknown) {
         // Looked at again with the next announcement or registration.
         for (const address of fresh) runtime.announced.add(address);
         throw error;
       }
     });
+    return added;
   }
 
   /** A new device that cannot be read does not hold up the known ones. */
@@ -1130,8 +1184,11 @@ export class CentralUnit {
     runtime.pingPong.beginCheck();
     const answers = await this.pingInterface(runtime);
     if (answers) runtime.pingPong.handleCheckAnswered();
+    if (!answers) return true;
+    // Without PONGs a quiet interface and a forgotten callback look the same: it answers.
+    if (!runtime.pingPong.sendsPongs) return false;
     const callbackAlive = this.connectionState.isCallbackAlive(runtime.interfaceId);
-    return !answers || !callbackAlive || runtime.pingPong.isMismatch();
+    return !callbackAlive || runtime.pingPong.isMismatch();
   }
 
   /** Whether the interface answers one of a few pings, each given more time. */
@@ -1162,7 +1219,7 @@ export class CentralUnit {
     const { interfaceId } = runtime;
     // Stopped (or started anew) while the loss was being found out.
     if (this.recovery === undefined || this.runtimes.get(interfaceId) !== runtime) return;
-    runtime.registered = false;
+    if (runtime.registration === 'held') runtime.registration = 'lost';
     runtime.values.endRetries();
     this.connectionState.setState(interfaceId, ClientState.RECONNECTING, reason);
     await this.recovery.recover(interfaceId);
@@ -1205,6 +1262,11 @@ export class CentralUnit {
     }
     if (!recovery.isRecovering(runtime.interfaceId)) void this.recover(runtime, 'refresh failed');
     return false;
+  }
+
+  /** The values of the connected interfaces that could not be read (yet). */
+  public unreadValues(): DataPointKey[] {
+    return [...this.runtimes.values()].flatMap(({ values }) => values.unreadValues());
   }
 
   /** The state of every configured interface, in the configured order. */
@@ -1260,41 +1322,75 @@ export class CentralUnit {
   }
 
   /** First contact with an interface at start: does it answer, and does it take our callback? */
-  private async connectInterface(runtime: InterfaceRuntime): Promise<void> {
+  private async connectInterface(
+    runtime: InterfaceRuntime,
+    another: { readonly up: Promise<'another is up'>; readonly tell: () => void },
+  ): Promise<void> {
     // `init` may take long on a busy CCU, a ping may not: it finds a silent one early.
-    await runtime.client.ping(runtime.interfaceId);
-    await this.registerCallback(runtime);
+    let failure: unknown;
+    let answered = false;
+    for (const [index, timeoutMs] of PING_TIMEOUTS_MS.entries()) {
+      if (runtime.released) break;
+      const ping = runtime.client.ping(runtime.interfaceId, timeoutMs).then(
+        () => 'answered' as const,
+        (error: unknown) => {
+          failure = error;
+          return 'failed' as const;
+        },
+      );
+      // A slow one is waited for only while there is no other to start with.
+      const result = await (index === 0 ? ping : Promise.race([another.up, ping]));
+      answered = result === 'answered';
+      if (result !== 'failed') break;
+    }
+    if (!answered) {
+      throw failure === undefined
+        ? new NoConnectionError(`${runtime.interfaceId} does not answer`)
+        : toError(failure);
+    }
+    await this.register(runtime, () => this.registerCallback(runtime));
+    another.tell();
+  }
+
+  /** Run what registers the callback, so that {@link release} can wait for it. */
+  private async register(runtime: InterfaceRuntime, run: () => Promise<void>): Promise<void> {
+    const registering = run();
+    runtime.registering = registering.catch(() => undefined);
+    await registering;
   }
 
   private async registerCallback(runtime: InterfaceRuntime): Promise<void> {
     runtime.values.registering();
     await runtime.client.initProxy();
-    if (runtime.released) {
-      // Stopped meanwhile: nobody else takes this registration back.
-      await runtime.client.deinitProxy().catch(() => undefined);
-      this.assertNotReleased(runtime);
-    }
-    runtime.registered = true;
+    runtime.registration = 'held';
+    // Stopped meanwhile. The stop waits for this and takes it back; one that gave
+    // up waiting does not, because a newer start may use the same address by now.
+    this.assertNotReleased(runtime);
     runtime.pingPong.reset();
     this.connectionState.recordRegistration(runtime.interfaceId);
   }
 
   private async doReconnect(interfaceId: string): Promise<void> {
     const runtime = this.requireRuntime(interfaceId);
-    try {
-      await runtime.client.deinitProxy();
-    } catch {
-      // ignore: deinit may fail if the CCU forgot us; init below re-establishes.
-    }
-    runtime.registered = false;
-    // Stopped meanwhile: do not leave a registration behind.
-    this.requireRuntime(interfaceId);
-    await this.registerCallback(runtime);
+    await this.register(runtime, () => this.reRegister(runtime));
     // The CCU answers again (it may have rebooted and wiped every session): the
     // next JSON-RPC call logs in at once instead of waiting out the backoff, and
     // re-validates the session it holds before reusing it.
     this.session?.resetBackoff();
     this.session?.markStale();
+  }
+
+  private async reRegister(runtime: InterfaceRuntime): Promise<void> {
+    try {
+      await runtime.client.deinitProxy();
+      runtime.registration = 'none';
+    } catch {
+      // ignore: deinit may fail if the CCU forgot us; init below re-establishes.
+      if (runtime.registration === 'held') runtime.registration = 'lost';
+    }
+    // Stopped meanwhile: do not leave a registration behind.
+    this.requireRuntime(runtime.interfaceId);
+    await this.registerCallback(runtime);
   }
 
   /** What was found out for an earlier start must not reach a later one. */
@@ -1330,6 +1426,13 @@ export class CentralUnit {
     await this.tryAddAnnounced(runtime);
     return runtime.values.reread(() => void this.requireRuntime(interfaceId));
   }
+}
+
+/** Wait for `work`, but no longer than `ms`. */
+async function within(work: Promise<void>, ms: number): Promise<void> {
+  const limit = new AbortController();
+  await Promise.race([work, abortableSleep(ms, limit.signal)]);
+  limit.abort();
 }
 
 function toError(error: unknown): Error {

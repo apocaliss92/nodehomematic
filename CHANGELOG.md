@@ -11,9 +11,9 @@
 ### Changed
 
 - `start()` goes on with the interfaces that answer and rejects only when none does. It used to reject when one was silent. Each silent one is told as a `connection` event with a state other than `CONNECTED` before `start()` resolves (listen before you call it), and is tried until it answers; devices not known from the cache then arrive as `deviceAdded` and their values as `valueChanged`, before `CONNECTED`. So `start()` can resolve with devices missing from `devices()`.
-- A value that could not be read back after a lost link reads `null`, told as `valueChanged` with `value: null` (and as `valueUnread`). It used to keep its old value silently. It is read again after 5, 10, 20, 40 and 80 s and then one channel a minute, until it answers; the same holds for a value that could not be read at start.
+- A value that could not be read back after a lost link reads `null`, told as `valueChanged` with `value: null` (and as `valueUnread`). It used to keep its old value silently. It is read again after 5, 10, 20, 40 and 80 s and then one channel a minute, until it answers; a value that could not be read at start, or that the answer left out, is told as `valueUnread` before `start()` resolves and tried again the same way.
 - `HmLock.isLocked` of a classic RF lock is `false` while its state is unknown. It used to be `true`.
-- An interface is lost when it leaves three pings in a row unanswered, which wait 10, 20 and 30 s: together as long as the one ping of 60 s before. A ping that fails at once is repeated at once. The first ping of `start()` waits 10 s.
+- An interface is lost when it leaves three pings in a row unanswered, which wait 10, 20 and 30 s: together as long as the one ping of 60 s before. A ping that fails at once is repeated at once. `start()` waits as long only while no interface has answered; one that is slow while another answers joins later.
 - Values are read back with one `getParamset` per channel, like at start; `getValue` is used only for what that did not give.
 - A `newDevices` push for devices already known is ignored: no `deviceAdded`, no descriptions fetched, no names re-read (use `refreshNames()`). The CCU sends one for every device after each registration. A new device is told once, and only its own descriptions are fetched.
 
@@ -25,8 +25,10 @@
 - An interface that came back after `FAILED` is told as `CONNECTED`.
 - An interface that goes away again while its values are read back is not told as `CONNECTED`.
 - A CCU that restarted between two checks answers pings but has forgotten the callback. It is noticed after three checks without any event, about 45 s to 1 min, when it sent a PONG before; it used to take 3 to 4 minutes.
-- Reads our own circuit breaker refused do not count as read: the re-read waits for the breaker, and fails as a whole when nothing gets through.
-- A `stop()` during a registration or a re-read leaves no callback behind on the CCU.
+- Value reads without an answer no longer open the circuit breaker, which refused the reads after them: a ping tells whether the interface is gone or only this channel is silent. After two silent channels the rest of that device is not asked but tried again later, like any value that could not be read.
+- A `stop()` during a registration waits for it (5 s at most) and takes the callback back; it asks a lost interface once, for 2 s. A `start()` waits for a `stop()` that is under way.
+- An interface that never sends a PONG is no longer lost for that, nor for being quiet: it answers pings.
+- The values of a device paired while connected are read at once.
 - An outage of more than 3 minutes is not followed by a second, false one.
 - An interface missing from the description cache is discovered at the next start.
 - The value read at start no longer replaces a newer one pushed meanwhile, and a device the CCU lists again keeps its values.

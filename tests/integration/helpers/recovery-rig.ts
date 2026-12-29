@@ -10,7 +10,6 @@ import type { AddressInfo } from 'node:net';
 import { FakeCcu } from '../fake-ccu/fake-ccu.js';
 import { createHomematicForTest, type Homematic } from '../../../src/api/homematic.js';
 import { InterfaceClient } from '../../../src/transport/interface-client.js';
-import { CircuitBreaker } from '../../../src/transport/resilience/circuit-breaker.js';
 import {
   InMemoryStorageBackend,
   type StorageBackend,
@@ -29,16 +28,11 @@ export class Waits {
   private open = false;
   private held: Array<() => void> = [];
 
-  /** The time that passed in these waits: the clock of the circuit breakers. */
-  public waitedMs = 0;
-
-  public readonly sleep = async (ms: number): Promise<void> => {
-    await new Promise<void>((resolve) => {
+  public readonly sleep = (): Promise<void> =>
+    new Promise((resolve) => {
       if (this.open) setTimeout(resolve, 1);
       else this.held.push(resolve);
     });
-    this.waitedMs += ms;
-  };
 
   /** Let every wait pass, now and from here on. */
   public pass(): void {
@@ -111,6 +105,10 @@ export interface RigOptions {
   readonly callbackPort?: number;
   readonly storage?: StorageBackend;
   readonly now?: () => number;
+  /** How long a call waits for its answer; short unless a test needs a slow one. */
+  readonly rpcTimeoutMs?: number;
+  /** How long a stop waits for a registration under way. */
+  readonly stopWaitMs?: number;
 }
 
 export function buildRig(options: RigOptions): Rig {
@@ -132,11 +130,14 @@ export function buildRig(options: RigOptions): Rig {
         interface: iface,
         host: HOST,
         port: options.ports[iface]!,
-        timeoutMs: RPC_TIMEOUT_MS,
-        circuitBreaker: new CircuitBreaker({ now: () => waits.waitedMs }),
+        timeoutMs: options.rpcTimeoutMs ?? RPC_TIMEOUT_MS,
         callbackUrlProvider: () => `http://${HOST}:${central.callbackPort}`,
       }),
-    timings: { connectionCheckMs: 3_600_000, valueRefreshMs: 3_600_000 },
+    timings: {
+      connectionCheckMs: 3_600_000,
+      valueRefreshMs: 3_600_000,
+      ...(options.stopWaitMs !== undefined ? { stopWaitMs: options.stopWaitMs } : {}),
+    },
     recoverySleep: waits.sleep,
   });
   const hm = createHomematicForTest({ host: HOST, interfaces, callback }, { central });

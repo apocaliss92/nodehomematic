@@ -120,6 +120,15 @@ const BYPASS_METHODS = new Set<string>([
   'clientServerInitialized',
 ]);
 
+/** How {@link InterfaceClient.getParamset} and {@link InterfaceClient.getValue} ask. */
+export interface ReadOptions {
+  /**
+   * Wait this long at most and leave the circuit breaker out of it: the caller
+   * finds out by a ping whether the interface is gone or only this read is silent.
+   */
+  readonly probeMs?: number;
+}
+
 interface CallGuardOptions {
   readonly bypassBreaker?: boolean;
   readonly timeoutMs?: number;
@@ -167,11 +176,6 @@ export class InterfaceClient {
     return buildInterfaceId(this.centralName, this.iface);
   }
 
-  /** How long the circuit breaker still refuses calls, in ms; 0 when it permits them. */
-  public get breakerOpenForMs(): number {
-    return this.breaker.openForMs;
-  }
-
   /** Current connection lifecycle state. */
   public get state(): ClientState {
     return this.machine.state;
@@ -209,10 +213,13 @@ export class InterfaceClient {
    * De-register the callback proxy: `init(callbackUrl)` (SINGLE argument).
    * Drives the state machine toward DISCONNECTED.
    */
-  public async deinitProxy(): Promise<void> {
+  public async deinitProxy(timeoutMs: number = this.timeoutMs): Promise<void> {
     try {
       const url = this.registeredUrl ?? this.callbackUrlProvider();
-      await this.callGuarded('init', [url], { bypassBreaker: true });
+      await this.callGuarded('init', [url], {
+        bypassBreaker: true,
+        timeoutMs: Math.min(timeoutMs, this.timeoutMs),
+      });
     } finally {
       this.markDisconnected('deinitProxy');
     }
@@ -264,14 +271,28 @@ export class InterfaceClient {
   public async getParamset(
     channelAddress: string,
     paramsetKey: ParamsetTarget,
+    options: ReadOptions = {},
   ): Promise<Record<string, unknown>> {
-    const result = await this.callGuarded('getParamset', [channelAddress, paramsetKey]);
+    const result = await this.callGuarded(
+      'getParamset',
+      [channelAddress, paramsetKey],
+      this.readGuard(options),
+    );
     return asStruct(result);
   }
 
   /** `getValue(channelAddress, parameter)` → any. */
-  public async getValue(channelAddress: string, parameter: string): Promise<unknown> {
-    return this.callGuarded('getValue', [channelAddress, parameter]);
+  public async getValue(
+    channelAddress: string,
+    parameter: string,
+    options: ReadOptions = {},
+  ): Promise<unknown> {
+    return this.callGuarded('getValue', [channelAddress, parameter], this.readGuard(options));
+  }
+
+  private readGuard({ probeMs }: ReadOptions): CallGuardOptions {
+    if (probeMs === undefined) return {};
+    return { bypassBreaker: true, timeoutMs: Math.min(probeMs, this.timeoutMs) };
   }
 
   /**

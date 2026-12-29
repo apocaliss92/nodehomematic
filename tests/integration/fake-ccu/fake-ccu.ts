@@ -312,14 +312,20 @@ export class FakeCcu {
   private beforeInit: (() => void) | undefined;
   /** How many of the next pings are never answered. */
   private pingsToIgnore = 0;
-  /** How many of the next value reads are never answered, while everything else is. */
-  private readsToIgnore = 0;
+  /** Devices whose value reads are never answered, while everything else is. */
+  private readonly silentDevices = new Set<string>();
+  /** `${address}|${parameter}` the VALUES paramset leaves out of its answer. */
+  private readonly omitted = new Set<string>();
+  /** While true, registrations are held; {@link releaseInits} answers them. */
+  private initsHeld: Array<() => void> | undefined;
   /** When true, no PONG is pushed. */
   private pongsMuted = false;
   /** Callback registrations accepted. */
   private registrations = 0;
   /** XML-RPC requests received, answered or not. */
   private requests = 0;
+  /** Channel address of every value read received, answered or not. */
+  public readonly readLog: string[] = [];
   /** XML-RPC method names served or refused, in order. */
   private readonly methodLog: string[] = [];
   /** When true, the WebUI answers HTTP 503 (a CCU still booting). */
@@ -444,9 +450,33 @@ export class FakeCcu {
     this.pingsToIgnore = count;
   }
 
-  /** Never answer the next `count` value reads; everything else is answered. */
-  public ignoreNextReads(count: number): void {
-    this.readsToIgnore = count;
+  /** Never answer a value read of a device (or answer again); everything else is answered. */
+  public setDeviceSilent(address: string, silent: boolean): void {
+    if (silent) this.silentDevices.add(address);
+    else this.silentDevices.delete(address);
+  }
+
+  /** Leave a value out of the VALUES paramset (or give it again). */
+  public omitValue(address: string, parameter: string, omit: boolean): void {
+    if (omit) this.omitted.add(valueKey(address, parameter));
+    else this.omitted.delete(valueKey(address, parameter));
+  }
+
+  /** Hold every registration from here on, until {@link releaseInits}. */
+  public holdInits(): void {
+    this.initsHeld = [];
+  }
+
+  /** How many registrations are held. */
+  public get heldInits(): number {
+    return this.initsHeld?.length ?? 0;
+  }
+
+  /** Accept the held registrations now, and later ones at once. */
+  public releaseInits(): void {
+    const held = this.initsHeld ?? [];
+    this.initsHeld = undefined;
+    for (const answer of held) answer();
   }
 
   /** Answer pings without pushing their PONG (or push it again). */
@@ -757,25 +787,28 @@ export class FakeCcu {
       return;
     }
 
-    if (this.leavesUnanswered(methodName)) return;
-    try {
-      const result = this.dispatchXmlRpc(methodName, params);
-      writeXml(res, serializeMethodResponse(result));
-    } catch (err) {
-      writeXml(res, serializeFault(-1, err instanceof Error ? err.message : String(err)));
-    }
+    if (this.leavesUnanswered(methodName, params)) return;
+    const answer = (): void => {
+      try {
+        const result = this.dispatchXmlRpc(methodName, params);
+        writeXml(res, serializeMethodResponse(result));
+      } catch (err) {
+        writeXml(res, serializeFault(-1, err instanceof Error ? err.message : String(err)));
+      }
+    };
+    if (methodName === 'init' && params.length > 1 && this.initsHeld !== undefined) {
+      this.initsHeld.push(answer);
+    } else answer();
   }
 
-  private leavesUnanswered(method: string): boolean {
+  private leavesUnanswered(method: string, params: readonly XmlRpcValue[]): boolean {
     if (method === 'ping' && this.pingsToIgnore > 0) {
       this.pingsToIgnore -= 1;
       return true;
     }
-    if (this.readsToIgnore > 0 && (method === 'getParamset' || method === 'getValue')) {
-      this.readsToIgnore -= 1;
-      return true;
-    }
-    return false;
+    if (method !== 'getParamset' && method !== 'getValue') return false;
+    this.readLog.push(String(params[0]));
+    return this.silentDevices.has(String(params[0]).split(':')[0] ?? '');
   }
 
   private dispatchXmlRpc(method: string, params: readonly XmlRpcValue[]): XmlRpcValue {
@@ -898,6 +931,7 @@ export class FakeCcu {
     for (const [parameter, data] of Object.entries(description)) {
       // A CCU answers only what can be read, not key presses or event-only values.
       if (((data.OPERATIONS ?? 0) & 1) === 0) continue;
+      if (this.omitted.has(valueKey(channelAddress, parameter))) continue;
       const stored = this.values.get(valueKey(channelAddress, parameter));
       result[parameter] = stored ?? data.DEFAULT ?? 0;
     }

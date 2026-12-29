@@ -49,6 +49,8 @@ export class PingPongTracker {
   private readonly unknown = new Map<string, number>();
   /** The CCU sent one of our PONGs since the last {@link reset}: it does send them. */
   private pongSeen = false;
+  /** The same, whatever was registered since. */
+  private pongEverSeen = false;
   /** Checks the CCU answered since the last event of any kind. */
   private unheard = 0;
   /** An event arrived since the last check began. */
@@ -83,6 +85,11 @@ export class PingPongTracker {
     if (!this.heard) this.unheard += 1;
   }
 
+  /** The CCU ever sent one of our PONGs: only then does their absence mean anything. */
+  public get sendsPongs(): boolean {
+    return this.pongEverSeen;
+  }
+
   /** An event of any kind arrived: the CCU still has our callback. */
   public handleEvent(): void {
     this.heard = true;
@@ -101,6 +108,7 @@ export class PingPongTracker {
   /** Record a received PONG carrying `token`. */
   public handleReceivedPong(token: string): void {
     this.pongSeen = true;
+    this.pongEverSeen = true;
     // Matched a ping we were waiting for → reconciled.
     if (this.pending.delete(token)) {
       return;

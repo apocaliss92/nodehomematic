@@ -2,18 +2,19 @@
  * {@link InterfaceValues} — reads the VALUES of one interface and knows which of
  * them could not be read.
  *
- * Three occasions, one read ({@link InterfaceValues.readChannel}): at start
- * ({@link InterfaceValues.seedChannel}), after the callback was registered again
- * ({@link InterfaceValues.reread}), and later for what neither got: a few rounds
- * with growing pauses ({@link InterfaceValues.retryUnread}), then one channel at
- * a time from a slow job ({@link InterfaceValues.tryUnread}).
+ * Three occasions, one kind of read ({@link InterfaceValues.ask}): the first one
+ * ({@link InterfaceValues.seedTasks}, {@link InterfaceValues.readNew}), after the
+ * callback was registered again ({@link InterfaceValues.reread}), and later for
+ * what neither got: a few rounds with growing pauses
+ * ({@link InterfaceValues.retryUnread}), then one channel at a time from a slow
+ * job ({@link InterfaceValues.tryUnread}).
  *
- * A value the CCU did not give is forgotten; one it was never asked for, because
- * our own circuit breaker refused the call, is not: that fails the whole re-read.
+ * A read without an answer is judged by a ping, not by the circuit breaker: when
+ * the ping is answered, only that channel is silent and the others are read on.
  */
 import { ParameterType, ParamsetKey } from '../support/constants.js';
 import { dpkToUniqueId, makeDpk, type DataPointKey } from '../support/dpk.js';
-import { CircuitBreakerOpenError, NoConnectionError, TimeoutError } from '../support/errors.js';
+import { NoConnectionError, TimeoutError } from '../support/errors.js';
 import type { InterfaceClient } from '../transport/interface-client.js';
 import type { RecoverySleep } from './connection/recovery.js';
 import type { DeviceRegistry } from './device-registry.js';
@@ -23,12 +24,19 @@ import type { CachedValue, ValueCache } from './store/value-cache.js';
 
 /** Pauses before the quick rounds over the values that could not be read. */
 const RETRY_PAUSES_MS = [5_000, 10_000, 20_000, 40_000, 80_000] as const;
-/** Waits for the open circuit breaker without any answer in between, before a re-read fails. */
-const MAX_VAIN_WAITS = 3;
+/** Channels in a row that may be refused before a round ends: the CCU is not ready yet. */
+const MAX_REFUSED_IN_A_ROW = 5;
+/** Silent channels after which the rest of their device is not asked. */
+const MAX_SILENT_PER_DEVICE = 2;
+/** How long a read waits for its answer. */
+const READ_TIMEOUT_MS = 30_000;
+/** The same once {@link PATIENT_SILENT_READS} went unanswered: silence may not add up to hours. */
+const SHORT_READ_TIMEOUT_MS = 5_000;
+const PATIENT_SILENT_READS = 4;
 
 export interface InterfaceValuesOptions {
   readonly interfaceId: string;
-  readonly client: Pick<InterfaceClient, 'getParamset' | 'getValue' | 'breakerOpenForMs'>;
+  readonly client: Pick<InterfaceClient, 'getParamset' | 'getValue'>;
   readonly registry: DeviceRegistry;
   readonly valueCache: ValueCache;
   readonly eventBus: EventBus;
@@ -41,13 +49,40 @@ export interface InterfaceValuesOptions {
 /** The values to read from one channel. */
 interface ChannelRead {
   readonly address: string;
-  readonly values: readonly WantedValue[];
+  readonly values: readonly DataPointKey[];
 }
 
-interface WantedValue {
-  readonly dpk: DataPointKey;
-  /** It was known once, so the channel leaving it out of its answer is not enough. */
-  readonly wasKnown: boolean;
+/**
+ * How a read call ended. `refused`: the CCU answered with a fault. `silent`: this
+ * call got no answer although a ping does.
+ */
+type ReadOutcome<T> =
+  | { readonly outcome: 'answered'; readonly value: T }
+  | { readonly outcome: 'refused' | 'silent' };
+
+/** The silence met in one pass over the channels: it shortens what follows. */
+class Silence {
+  private total = 0;
+  private readonly byDevice = new Map<string, number>();
+
+  public get timeoutMs(): number {
+    return this.total < PATIENT_SILENT_READS ? READ_TIMEOUT_MS : SHORT_READ_TIMEOUT_MS;
+  }
+
+  public add(channelAddress: string): void {
+    const device = deviceOf(channelAddress);
+    this.total += 1;
+    this.byDevice.set(device, (this.byDevice.get(device) ?? 0) + 1);
+  }
+
+  /** Enough channels of this device were silent: the rest is not asked. */
+  public covers(channelAddress: string): boolean {
+    return (this.byDevice.get(deviceOf(channelAddress)) ?? 0) >= MAX_SILENT_PER_DEVICE;
+  }
+}
+
+function deviceOf(channelAddress: string): string {
+  return channelAddress.split(':')[0] ?? channelAddress;
 }
 
 export class InterfaceValues {
@@ -61,7 +96,6 @@ export class InterfaceValues {
   /** The quick rounds are over: {@link tryUnread} takes what is left. */
   private slow = false;
   private trying = false;
-  private vainWaits = 0;
 
   public constructor(private readonly options: InterfaceValuesOptions) {}
 
@@ -83,56 +117,89 @@ export class InterfaceValues {
     this.stopped.abort();
   }
 
-  // --- start ----------------------------------------------------------------
-
-  /** Addresses of the channels that advertise at least one VALUES parameter. */
-  public channelAddresses(): string[] {
-    return this.channels()
-      .filter((channel) => [...channel.parameters.values()].some((spec) => spec.VALUES))
-      .map((channel) => channel.address);
-  }
+  // --- first read -----------------------------------------------------------
 
   /**
-   * First read of a channel: takes all it answers and resolves how many values
-   * that was. Never rejects; a channel that faults is left to the retries.
+   * The first read of every channel, of all devices or of `devices`, as tasks
+   * that may run side by side. Each takes all its channel answers and resolves
+   * how many values that was; none rejects. What was not given, a readable value
+   * the answer leaves out included, is left to the retries.
    */
-  public async seedChannel(address: string): Promise<number> {
-    const { client, interfaceId, valueCache } = this.options;
-    let answer: Record<string, unknown>;
-    try {
-      answer = await client.getParamset(address, ParamsetKey.VALUES);
-    } catch {
-      const read = this.stateReads().find((candidate) => candidate.address === address);
-      if (read !== undefined) this.unread.set(address, read);
-      return 0;
-    }
+  public seedTasks(devices?: ReadonlySet<string>): Array<() => Promise<number>> {
+    const silence = new Silence();
+    let gone = false;
+    return this.channels()
+      .filter(({ address }) => devices === undefined || devices.has(deviceOf(address)))
+      .filter((channel) => [...channel.parameters.values()].some((spec) => spec.VALUES))
+      .map((channel) => async () => {
+        let count = 0;
+        if (!gone && !silence.covers(channel.address)) {
+          try {
+            count = await this.seedChannel(channel.address, silence);
+          } catch {
+            gone = true; // the interface does not even answer a ping
+          }
+        }
+        this.queue(channel.address, this.missing(this.statesOf(channel, true)));
+        return count;
+      });
+  }
+
+  private async seedChannel(address: string, silence: Silence): Promise<number> {
+    const answer = await this.readParamset(address, silence);
+    if (answer.outcome !== 'answered') return 0;
     let count = 0;
-    for (const [parameter, value] of Object.entries(answer)) {
-      const dpk = makeDpk(interfaceId, address, ParamsetKey.VALUES, parameter);
+    for (const [parameter, value] of Object.entries(answer.value)) {
+      const dpk = makeDpk(this.options.interfaceId, address, ParamsetKey.VALUES, parameter);
       // Only a push can have filled it since the start: it is newer than this answer.
-      if (valueCache.get(dpk) !== undefined) continue;
+      if (this.options.valueCache.get(dpk) !== undefined) continue;
       await this.take(dpk, value);
       count += 1;
     }
     return count;
   }
 
+  /** Read devices that came while the interface is up, and tell what they did not give. */
+  public async readNew(devices: ReadonlySet<string>): Promise<void> {
+    for (const task of this.seedTasks(devices)) await task();
+    for (const dpk of this.unreadValues()) {
+      if (devices.has(deviceOf(dpk.channelAddress))) await this.publishUnread(dpk, false);
+    }
+    void this.retryUnread();
+  }
+
+  /** The values that could not be read and were not sent since. */
+  public unreadValues(): DataPointKey[] {
+    return [...this.unread.values()].flatMap(({ values }) => this.missing(values));
+  }
+
+  private missing(values: readonly DataPointKey[]): DataPointKey[] {
+    return values.filter((dpk) => this.options.valueCache.get(dpk) === undefined);
+  }
+
+  /** Put a channel at the end of those to try again, or drop it when nothing is left. */
+  private queue(address: string, values: readonly DataPointKey[]): void {
+    this.unread.delete(address);
+    if (values.length > 0) this.unread.set(address, { address, values });
+  }
+
   // --- after a registration -------------------------------------------------
 
   /**
    * Re-read every state of the interface, one call at a time, and publish each
-   * like the read at start: the data points take it, and the facade tells only
-   * what changed. What the CCU did not give is forgotten and told; what it only
-   * sends as an event is told and kept. Resolves whether all that can be read
-   * was; rejects, having forgotten nothing, when the interface went away or the
-   * circuit breaker let no read through.
+   * like the first read: the data points take it, and the facade tells only what
+   * changed. What the CCU did not give is forgotten and told; what it only sends
+   * as an event is told and kept. Resolves whether all that can be read was;
+   * rejects, having forgotten nothing, when the interface does not answer a ping.
    */
   public async reread(assertRunning: () => void): Promise<boolean> {
-    this.vainWaits = 0;
+    const silence = new Silence();
     const unread: ChannelRead[] = [];
     for (const read of this.stateReads()) {
       assertRunning();
-      const values = await this.readChannel(read, true);
+      const values = silence.covers(read.address)
+        ? read.values
+        : await this.readChannel(read, silence);
       if (values.length > 0) unread.push({ address: read.address, values });
     }
     // A fault per value and an interface that is going down look the same from here.
@@ -143,9 +210,12 @@ export class InterfaceValues {
     }
     assertRunning();
     this.unread.clear();
-    for (const read of unread) {
-      this.unread.set(read.address, read);
-      for (const { dpk } of read.values) await this.giveUp(dpk);
+    for (const { address, values } of unread) {
+      this.queue(
+        address,
+        values.filter((dpk) => this.isHeldFromBefore(dpk)),
+      );
+      for (const dpk of values) await this.giveUp(dpk);
     }
     await this.tellUnconfirmed();
     return unread.length === 0;
@@ -161,7 +231,7 @@ export class InterfaceValues {
   /** Values without a read: whether one held from before is still true is not known. */
   private async tellUnconfirmed(): Promise<void> {
     for (const channel of this.channels()) {
-      for (const { dpk } of this.statesOf(channel, false)) {
+      for (const dpk of this.statesOf(channel, false)) {
         if (this.options.valueCache.get(dpk) === undefined || !this.isHeldFromBefore(dpk)) continue;
         await this.publishUnread(dpk, true);
       }
@@ -190,9 +260,13 @@ export class InterfaceValues {
     for (const pause of RETRY_PAUSES_MS) {
       if (this.unread.size === 0) return;
       await this.options.sleep(pause, this.stopped.signal);
+      let refused = 0;
       for (const address of [...this.unread.keys()]) {
         if (round !== this.round) return;
-        if ((await this.retryChannel(address)) === 'stop') break;
+        const result = await this.retryChannel(address);
+        if (result === 'stop') break;
+        refused = result === 'read' ? 0 : refused + 1;
+        if (refused >= MAX_REFUSED_IN_A_ROW) break;
       }
       if (round !== this.round) return;
     }
@@ -212,59 +286,54 @@ export class InterfaceValues {
     }
   }
 
-  /** `stop`: nothing can be read right now, not even another channel. */
+  /** `stop`: the interface does not answer, or is read anew. */
   private async retryChannel(address: string): Promise<'read' | 'unread' | 'stop'> {
     const read = this.unread.get(address);
     if (read === undefined) return 'read';
     const { round } = this;
-    let values: readonly WantedValue[];
+    let values: readonly DataPointKey[];
     try {
       // A value the CCU sent meanwhile needs no read.
-      const missing = read.values.filter(
-        ({ dpk }) => this.options.valueCache.get(dpk) === undefined,
-      );
-      values = missing.length === 0 ? [] : await this.readChannel({ address, values: missing });
+      const missing = this.missing(read.values);
+      values =
+        missing.length === 0
+          ? []
+          : await this.readChannel({ address, values: missing }, new Silence());
     } catch {
       return 'stop';
     }
     if (round !== this.round) return 'stop';
-    this.unread.delete(address);
-    if (values.length === 0) return 'read';
-    this.unread.set(address, { address, values });
-    return 'unread';
+    this.queue(address, values);
+    return values.length === 0 ? 'read' : 'unread';
   }
 
   // --- reading --------------------------------------------------------------
 
   /**
    * Read values of one channel: its paramset, and one by one what that did not
-   * give. Resolves those the CCU did not answer. Rejects when the interface is
-   * gone, or when the circuit breaker refuses (`patient`: after waiting for it).
+   * give. Resolves those the CCU did not answer; rejects when the interface does
+   * not answer a ping.
    */
-  private async readChannel(read: ChannelRead, patient = false): Promise<WantedValue[]> {
+  private async readChannel(read: ChannelRead, silence: Silence): Promise<DataPointKey[]> {
     const { client, valueCache } = this.options;
-    const before = new Map(read.values.map(({ dpk }) => [dpk, valueCache.get(dpk)]));
-    const paramset = await this.ask(
-      () => client.getParamset(read.address, ParamsetKey.VALUES),
-      patient,
-    );
+    const before = new Map(read.values.map((dpk) => [dpk, valueCache.get(dpk)]));
+    const paramset = await this.readParamset(read.address, silence);
     if (paramset.outcome === 'silent') return [...read.values];
 
-    const unread: WantedValue[] = [];
-    for (const wanted of read.values) {
-      const { dpk, wasKnown } = wanted;
-      let value: unknown;
-      if (paramset.outcome === 'answered' && Object.hasOwn(paramset.value, dpk.parameter)) {
-        value = paramset.value[dpk.parameter];
-      } else {
-        // The CCU holds none, and none was ever known.
-        if (paramset.outcome === 'answered' && !wasKnown) continue;
-        const single = await this.ask(
-          () => client.getValue(dpk.channelAddress, dpk.parameter),
-          patient,
-        );
+    const given = paramset.outcome === 'answered' ? paramset.value : {};
+    const unread: DataPointKey[] = [];
+    let silent = false;
+    for (const dpk of read.values) {
+      let value = given[dpk.parameter];
+      if (!Object.hasOwn(given, dpk.parameter)) {
+        const single: ReadOutcome<unknown> = silent
+          ? { outcome: 'silent' }
+          : await this.ask(read.address, silence, (timeoutMs) =>
+              client.getValue(dpk.channelAddress, dpk.parameter, { probeMs: timeoutMs }),
+            );
         if (single.outcome !== 'answered') {
-          unread.push(wanted);
+          silent = single.outcome === 'silent';
+          unread.push(dpk);
           continue;
         }
         value = single.value;
@@ -275,37 +344,30 @@ export class InterfaceValues {
     return unread;
   }
 
-  /**
-   * One read call. `refused`: the CCU answered with a fault. `silent`: this call
-   * got no answer although a ping does.
-   */
+  private readParamset(
+    address: string,
+    silence: Silence,
+  ): Promise<ReadOutcome<Record<string, unknown>>> {
+    return this.ask(address, silence, (timeoutMs) =>
+      this.options.client.getParamset(address, ParamsetKey.VALUES, { probeMs: timeoutMs }),
+    );
+  }
+
+  /** One read call; rejects only when the interface does not answer a ping either. */
   private async ask<T>(
-    call: () => Promise<T>,
-    patient: boolean,
-  ): Promise<
-    { readonly outcome: 'answered'; readonly value: T } | { readonly outcome: 'refused' | 'silent' }
-  > {
-    for (;;) {
-      try {
-        const value = await call();
-        this.vainWaits = 0;
-        return { outcome: 'answered', value };
-      } catch (error: unknown) {
-        if (error instanceof CircuitBreakerOpenError) {
-          if (!patient || this.vainWaits >= MAX_VAIN_WAITS || this.stopped.signal.aborted) {
-            throw error;
-          }
-          this.vainWaits += 1;
-          await this.options.sleep(this.options.client.breakerOpenForMs, this.stopped.signal);
-          continue;
-        }
-        if (!(error instanceof NoConnectionError || error instanceof TimeoutError)) {
-          this.vainWaits = 0;
-          return { outcome: 'refused' };
-        }
-        if (!(await this.options.answers())) throw error;
-        return { outcome: 'silent' };
+    address: string,
+    silence: Silence,
+    call: (timeoutMs: number) => Promise<T>,
+  ): Promise<ReadOutcome<T>> {
+    try {
+      return { outcome: 'answered', value: await call(silence.timeoutMs) };
+    } catch (error: unknown) {
+      if (!(error instanceof NoConnectionError || error instanceof TimeoutError)) {
+        return { outcome: 'refused' };
       }
+      silence.add(address);
+      if (!(await this.options.answers())) throw error;
+      return { outcome: 'silent' };
     }
   }
 
@@ -338,17 +400,14 @@ export class InterfaceValues {
   }
 
   /** The VALUES parameters of a channel that are a state; a key press (ACTION) is none. */
-  private statesOf(channel: ChannelNode, readable: boolean): WantedValue[] {
-    const missed = this.unread.get(channel.address)?.values.filter(({ wasKnown }) => wasKnown);
-    const states: WantedValue[] = [];
+  private statesOf(channel: ChannelNode, readable: boolean): DataPointKey[] {
+    const states: DataPointKey[] = [];
     for (const [parameter, { VALUES: spec }] of channel.parameters) {
       if (spec === undefined || spec.type === ParameterType.ACTION) continue;
       if (spec.readable !== readable) continue;
-      const dpk = makeDpk(this.options.interfaceId, channel.address, ParamsetKey.VALUES, parameter);
-      const wasKnown =
-        this.options.valueCache.get(dpk) !== undefined ||
-        missed?.some((value) => value.dpk.parameter === parameter) === true;
-      states.push({ dpk, wasKnown });
+      states.push(
+        makeDpk(this.options.interfaceId, channel.address, ParamsetKey.VALUES, parameter),
+      );
     }
     return states;
   }

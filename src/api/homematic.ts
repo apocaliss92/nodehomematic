@@ -366,6 +366,7 @@ export class Homematic {
       // immediately. Live pushes flow through the valueReceived subscription.
       this.#backfillSeededValues();
       this.#tellMissingInterfaces();
+      this.#tellUnreadValues();
       await this.#initHub();
     } catch (error: unknown) {
       // Roll back so a failed start does not wedge the facade: a subsequent
@@ -1389,6 +1390,12 @@ export class Homematic {
     for (const { interfaceId, state } of this.#central.connections()) {
       if (state !== ClientState.CONNECTED) this.#emitter.emit('connection', { interfaceId, state });
     }
+  }
+
+  /** So were the values that could not be read; the central goes on asking for them. */
+  #tellUnreadValues(): void {
+    const at = Date.now();
+    for (const dpk of this.#central.unreadValues()) this.#onValueUnread(dpk, at, false);
   }
 
   #subscribe(): void {

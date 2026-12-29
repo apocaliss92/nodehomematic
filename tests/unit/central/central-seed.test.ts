@@ -110,6 +110,8 @@ describe('CentralUnit initial-value seeding', () => {
   it('drops the answer to a read that was under way when it was stopped', async () => {
     stub.answer = {};
     await central.start();
+    // Let the quick retries pass: one of them must not get the value first.
+    await new Promise((resolve) => setTimeout(resolve, 10));
     stub.answer = { STATE: true };
     stub.beforeAnswer = () => central.stop();
     await expect(central.refreshInterface(Interface.HMIP_RF)).resolves.toBe(false);
