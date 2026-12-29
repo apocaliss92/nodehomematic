@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
 ### Added
 
 - `Homematic.refreshInterface(name)` checks one interface now: ping, register the callback again, re-read the values. Resolves `false` when any of it failed; calls made meanwhile share the run.
