@@ -623,6 +623,8 @@ export class CentralUnit {
     this.assertCurrent(run);
 
     for (const runtime of connected) {
+      // A device added before this point is not read by its announcement.
+      if (this.fetchInitialValues) runtime.values.queueAllMissing();
       this.connectionState.setState(runtime.interfaceId, ClientState.CONNECTED);
     }
     this.registerSchedulerJobs();

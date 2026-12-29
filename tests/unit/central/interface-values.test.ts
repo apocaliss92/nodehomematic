@@ -173,3 +173,140 @@ describe('InterfaceValues of a device added again while the interface is registe
     expect(values.unreadValues()).toHaveLength(1);
   });
 });
+
+describe('InterfaceValues of a device that is swapped', () => {
+  interface Client {
+    getParamset: (address: string) => Promise<Record<string, unknown>>;
+    getValue: (address: string, parameter: string) => Promise<unknown>;
+  }
+
+  const spec = parameterSpecFromData({ TYPE: 'BOOL', OPERATIONS: 5, FLAGS: 1 });
+
+  /** A device with a STATE, and an X its paramset never gives. */
+  function twoStates(address: string): DeviceNode {
+    const node = device(address, 1);
+    const parameters = new Map([
+      ['STATE', { VALUES: spec }],
+      ['X', { VALUES: spec }],
+    ]);
+    return { ...node, channels: node.channels.map((channel) => ({ ...channel, parameters })) };
+  }
+
+  function setup(nodes: readonly DeviceNode[]) {
+    const registry = new DeviceRegistry();
+    for (const node of nodes) registry.upsert(node);
+    const valueCache = new ValueCache();
+    const passed: Array<() => void> = [];
+    const refuse = (): Promise<never> => Promise.reject(new Error('fault'));
+    const client: Client = {
+      getParamset: () => Promise.resolve({ STATE: false }),
+      getValue: refuse,
+    };
+    const eventBus = new EventBus();
+    const told: string[] = [];
+    eventBus.subscribe({
+      type: 'valueUnread',
+      handler: ({ dpk }) => void told.push(dpk.parameter),
+    });
+    const values = new InterfaceValues({
+      interfaceId: INTERFACE_ID,
+      client: {
+        getParamset: (address) => client.getParamset(address),
+        getValue: (address, parameter) => client.getValue(address, parameter),
+      },
+      registry,
+      valueCache,
+      eventBus,
+      now: () => 0,
+      sleep: () => new Promise((resolve) => passed.push(resolve)),
+      answers: () => Promise.resolve(true),
+    });
+    const swap = (node: DeviceNode): void => {
+      registry.removeDevice(node.address);
+      values.forgetDevice(node.address);
+      registry.upsert(node);
+    };
+    const held = () => [...valueCache.entries()].map(([id]) => id.split(':').at(-1));
+    const unread = () =>
+      values.unreadValues().map((dpk) => `${dpk.channelAddress} ${dpk.parameter}`);
+    return { client, values, swap, held, unread, refuse, passed, told };
+  }
+
+  it('keeps nothing the paramset of the old one gave', async () => {
+    const node = twoStates('A');
+    const { client, values, swap, held, unread } = setup([
+      {
+        ...node,
+        channels: node.channels.map((c) => ({
+          ...c,
+          parameters: new Map([...c.parameters].reverse()),
+        })),
+      },
+    ]);
+    // X is asked first, alone; the paramset already gave STATE.
+    client.getValue = () => {
+      swap(node);
+      return Promise.resolve(true);
+    };
+    await expect(values.reread(() => undefined)).resolves.toBe(false);
+    expect(held()).toEqual([]);
+    expect(unread()).toEqual(['A:1 STATE', 'A:1 X']);
+  });
+
+  it('tells as unread also what the old one gave before it went', async () => {
+    const node = twoStates('A');
+    const { client, values, swap, held, told, refuse } = setup([node]);
+    client.getValue = () => {
+      swap(node);
+      return refuse();
+    };
+    await values.reread(() => undefined);
+    expect(held()).toEqual([]);
+    expect(told).toEqual(['STATE', 'X']);
+  });
+
+  it('goes on asking for what the new one could not give during the read', async () => {
+    const [a, b] = [device('A', 1), device('B', 1)];
+    const { client, values, swap, unread, refuse } = setup([a, b]);
+    client.getParamset = async (address) => {
+      if (address !== 'B:1') return { STATE: false };
+      swap(a);
+      client.getParamset = refuse;
+      await values.readNew(new Set(['A']));
+      return { STATE: false };
+    };
+    await expect(values.reread(() => undefined)).resolves.toBe(false);
+    expect(unread()).toEqual(['A:1 STATE']);
+  });
+
+  it('asks for the new one when the read had passed it', async () => {
+    const [a, b] = [device('A', 1), device('B', 1)];
+    const { client, values, swap, unread } = setup([a, b]);
+    client.getParamset = (address) => {
+      if (address === 'B:1') swap(a);
+      return Promise.resolve({ STATE: false });
+    };
+    await expect(values.reread(() => undefined)).resolves.toBe(false);
+    expect(unread()).toEqual(['A:1 STATE']);
+  });
+
+  it('goes on asking for all of the new one when a retry for the old one ends late', async () => {
+    const node = twoStates('A');
+    const { client, values, swap, unread, refuse, passed } = setup([node]);
+    await values.reread(() => undefined);
+    expect(unread()).toEqual(['A:1 X']);
+    let late = (): void => undefined;
+    client.getValue = () =>
+      new Promise((_resolve, reject) => (late = () => reject(new Error('fault'))));
+    void values.retryUnread();
+    passed[0]?.();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    swap(node);
+    client.getParamset = refuse;
+    for (const task of values.seedTasks(new Set(['A']))) await task();
+    expect(unread()).toEqual(['A:1 STATE', 'A:1 X']);
+    late();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(unread()).toEqual(['A:1 STATE', 'A:1 X']);
+  });
+});

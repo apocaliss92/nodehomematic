@@ -465,6 +465,18 @@ describe('a device that is removed and added again', () => {
     await vi.waitFor(() => expect(built.hm.devices()).toEqual([]));
   }
 
+  /** Swap A1 for one with another state while the channel `at` is read. */
+  function swapDuringRead(fake: FakeCcu, built: Rig, at: string): void {
+    fake.delayRead(at, async () => {
+      const added = new Promise<void>((resolve) => {
+        built.central.eventBus.subscribe({ type: 'deviceAdded', handler: () => resolve() });
+      });
+      fake.setStoredValue('A1:1', 'STATE', true);
+      await fake.emitDevices('readdedDevice', ['A1']);
+      await added;
+    });
+  }
+
   it('is read like a new one, although the value was known before', async () => {
     const a = await fakeInterface('A1');
     const built = rig({ ports: { [HMIP]: a.port } });
@@ -523,6 +535,31 @@ describe('a device that is removed and added again', () => {
     built.told.length = 0;
     await a.emitEvent('A1:1', 'REPORT', 7);
     expect(built.told).toEqual([]);
+  });
+
+  it('is asked for when it was swapped during a recovery, after its values were read', async () => {
+    const a = await fakeInterface('A1');
+    pairDevice(a, 'B1');
+    const built = rig({ ports: { [HMIP]: a.port }, rpcTimeoutMs: 5_000 });
+    await built.hm.start();
+    await outage(a, built, () => swapDuringRead(a, built, 'B1:1'));
+    expect(built.central.unreadValues().map(({ parameter }) => parameter)).toEqual([
+      'STATE',
+      'LEVEL',
+    ]);
+    built.waits.pass();
+    await vi.waitFor(() => expect(built.hm.getValue(STATE_A)).toBe(true));
+  });
+
+  it('is asked for when it was swapped during the first read, after its values were read', async () => {
+    const a = await fakeInterface('A1');
+    pairDevice(a, 'B1', 8);
+    const built = rig({ ports: { [HMIP]: a.port }, rpcTimeoutMs: 5_000 });
+    swapDuringRead(a, built, 'B1:8');
+    await built.hm.start();
+    expect(built.told).toContain('A1 STATE unread');
+    built.waits.pass();
+    await vi.waitFor(() => expect(built.hm.getValue(STATE_A)).toBe(true));
   });
 
   it('is not asked for what could not be read before it was removed', async () => {

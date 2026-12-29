@@ -304,6 +304,10 @@ export class FakeCcu {
   private readonly valueFaults = new Set<string>();
   /** Run before each value read is answered (a test changes the world mid-read). */
   private beforeRead: ((address: string) => void) | undefined;
+  /** The next read of `address` is answered once `until` resolved. */
+  private delayedRead:
+    | { readonly address: string; readonly until: () => Promise<void> }
+    | undefined;
   /** Channels whose paramset descriptions fault. */
   private readonly undescribed = new Set<string>();
   /** Run before a de-registration (`init` with one argument) is answered. */
@@ -537,6 +541,11 @@ export class FakeCcu {
   /** Run `hook` before each value read is answered. */
   public onRead(hook: ((address: string) => void) | undefined): void {
     this.beforeRead = hook;
+  }
+
+  /** Answer the next read of a channel only after `until` resolved. */
+  public delayRead(address: string, until: () => Promise<void>): void {
+    this.delayedRead = { address, until };
   }
 
   /** How often an XML-RPC method was called. */
@@ -831,6 +840,10 @@ export class FakeCcu {
       this.initsHeld.push(answer);
     } else if (methodName === 'ping' && this.heldPing === 'next') {
       this.heldPing = answer;
+    } else if (methodName === 'getParamset' && this.delayedRead?.address === params[0]) {
+      const { until } = this.delayedRead;
+      this.delayedRead = undefined;
+      void until().then(answer);
     } else answer();
   }
 

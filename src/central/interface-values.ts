@@ -153,7 +153,7 @@ export class InterfaceValues {
             gone = true; // the interface does not even answer a ping
           }
         }
-        this.queue(channel.address, this.missing(this.statesOf(channel, true)));
+        this.queueMissing(channel.address);
         return count;
       });
   }
@@ -191,10 +191,20 @@ export class InterfaceValues {
   }
 
   /** Put a channel at the end of those to try again, or drop it when nothing is left or it is gone. */
-  private queue(address: string, values: readonly DataPointKey[]): void {
+  private queueMissing(address: string): void {
     this.unread.delete(address);
-    const isListed = this.options.registry.getChannel(address) !== undefined;
-    if (values.length > 0 && isListed) this.unread.set(address, { address, values });
+    const channel = this.options.registry.getChannel(address);
+    if (channel === undefined) return;
+    const values = this.missing(this.statesOf(channel, true));
+    if (values.length > 0) this.unread.set(address, { address, values });
+  }
+
+  /**
+   * Leave every value that is not held to the retries: what a read did not give, and
+   * the device that was added again after a read had passed it.
+   */
+  public queueAllMissing(): void {
+    for (const { address } of this.channels()) this.queueMissing(address);
   }
 
   // --- after a registration -------------------------------------------------
@@ -223,16 +233,12 @@ export class InterfaceValues {
       );
     }
     assertRunning();
-    this.unread.clear();
-    for (const { address, values } of unread) {
-      this.queue(
-        address,
-        values.filter((dpk) => this.isHeldFromBefore(dpk)),
-      );
+    for (const { values } of unread) {
       for (const dpk of values) await this.giveUp(dpk);
     }
     await this.tellUnconfirmed();
-    return unread.length === 0;
+    this.queueAllMissing();
+    return unread.length === 0 && this.unread.size === 0;
   }
 
   /** Forget a value that could not be read again, unless it was pushed since the registration. */
@@ -317,7 +323,7 @@ export class InterfaceValues {
       return 'stop';
     }
     if (round !== this.round) return 'stop';
-    this.queue(address, values);
+    this.queueMissing(address);
     return values.length === 0 || values.length < missing.length ? 'read' : 'unread';
   }
 
@@ -325,11 +331,14 @@ export class InterfaceValues {
 
   /**
    * Read values of one channel: its paramset, and one by one what that did not
-   * give. Resolves those the CCU did not answer; rejects when the interface does
-   * not answer a ping.
+   * give. Resolves those the CCU did not answer, which is all of them when the device
+   * is removed meanwhile; rejects when the interface does not answer a ping.
    */
   private async readChannel(read: ChannelRead, silence: Silence): Promise<DataPointKey[]> {
     const { client, valueCache } = this.options;
+    const device = deviceOf(read.address);
+    const removals = this.removals.get(device);
+    const isRemoved = (): boolean => this.removals.get(device) !== removals;
     const before = new Map(read.values.map((dpk) => [dpk, valueCache.get(dpk)]));
     const paramset = await this.readParamset(read.address, silence);
     if (paramset.outcome === 'silent') return [...read.values];
@@ -352,10 +361,11 @@ export class InterfaceValues {
         }
         value = single.value;
       }
+      if (isRemoved()) break;
       // The CCU pushed this value while it was being read: the push is newer.
       if (valueCache.get(dpk) === before.get(dpk)) await this.take(dpk, value);
     }
-    return unread;
+    return isRemoved() ? [...read.values] : unread;
   }
 
   private readParamset(
