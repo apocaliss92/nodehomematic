@@ -27,7 +27,8 @@
 - A CCU that restarted between two checks answers pings but has forgotten the callback. It is noticed after three checks without any event, about 45 s to 1 min, when it sent a PONG before; it used to take 3 to 4 minutes.
 - Value reads without an answer no longer open the circuit breaker, which refused the reads after them: a ping tells whether the interface is gone or only this channel is silent. After two silent channels the rest of that device is not asked but tried again later, like any value that could not be read.
 - A `stop()` during a registration waits for it (5 s at most) and takes the callback back; it asks a lost interface once, for 2 s. A `start()` waits for a `stop()` that is under way.
-- An interface that never sends a PONG is no longer lost for that, nor for being quiet: it answers pings.
+- An interface other than `HmIP-RF` and `BidCos-RF` that never sends a PONG is no longer lost for that, nor for being quiet. While it sends no events, its callback is registered and its values are read again every 15 minutes, without telling it as lost.
+- A `stop()` before the first ping of a `start()` is answered leaves no callback behind on the CCU.
 - The values of a device paired while connected are read at once.
 - An outage of more than 3 minutes is not followed by a second, false one.
 - An interface missing from the description cache is discovered at the next start.

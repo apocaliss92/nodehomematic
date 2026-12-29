@@ -85,7 +85,7 @@ export class PingPongTracker {
     if (!this.heard) this.unheard += 1;
   }
 
-  /** The CCU ever sent one of our PONGs: only then does their absence mean anything. */
+  /** The CCU ever sent one of our PONGs, whatever was registered since. */
   public get sendsPongs(): boolean {
     return this.pongEverSeen;
   }
@@ -103,6 +103,14 @@ export class PingPongTracker {
    */
   public isUnheard(): boolean {
     return this.pongSeen && this.unheard >= UNHEARD_PING_COUNT;
+  }
+
+  /**
+   * True when the CCU answered more checks in a row without sending any event
+   * than PONGs may be missing, whether it ever sent one or not.
+   */
+  public isSilent(): boolean {
+    return this.unheard > this.mismatchThreshold;
   }
 
   /** Record a received PONG carrying `token`. */

@@ -310,6 +310,8 @@ export class FakeCcu {
   private beforeDeinit: (() => void) | undefined;
   /** Run before a registration is answered. */
   private beforeInit: (() => void) | undefined;
+  /** `next`: the next ping is held; else what answers the one held. */
+  private heldPing: 'next' | (() => void) | undefined;
   /** How many of the next pings are never answered. */
   private pingsToIgnore = 0;
   /** Devices whose value reads are never answered, while everything else is. */
@@ -443,6 +445,23 @@ export class FakeCcu {
   public failParamsetDescriptions(channelAddress: string, fails: boolean): void {
     if (fails) this.undescribed.add(channelAddress);
     else this.undescribed.delete(channelAddress);
+  }
+
+  /** Hold the next ping, and only that, until {@link releasePing}. */
+  public holdNextPing(): void {
+    this.heldPing = 'next';
+  }
+
+  /** Whether a ping is held. */
+  public get isPingHeld(): boolean {
+    return typeof this.heldPing === 'function';
+  }
+
+  /** Answer the held ping now. */
+  public releasePing(): void {
+    const held = this.heldPing;
+    this.heldPing = undefined;
+    if (typeof held === 'function') held();
   }
 
   /** Never answer the next `count` pings. */
@@ -798,6 +817,8 @@ export class FakeCcu {
     };
     if (methodName === 'init' && params.length > 1 && this.initsHeld !== undefined) {
       this.initsHeld.push(answer);
+    } else if (methodName === 'ping' && this.heldPing === 'next') {
+      this.heldPing = answer;
     } else answer();
   }
 

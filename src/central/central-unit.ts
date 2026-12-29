@@ -168,6 +168,13 @@ const TCP_CHECK_TIMEOUT_MS = 2_000;
  * be closed under one. Together as long as a single call may take.
  */
 const PING_TIMEOUTS_MS = [10_000, 20_000, 30_000] as const;
+/** These always send PONGs: when none comes, the callback does not arrive. */
+const PONG_INTERFACES: ReadonlySet<Interface> = new Set([Interface.HMIP_RF, Interface.BIDCOS_RF]);
+/**
+ * How long after its registration a silent interface that never sent a PONG is
+ * registered and read again: it may be quiet, or have forgotten the callback.
+ */
+const SILENT_RENEWAL_MS = 15 * 60_000;
 /** How long a stop waits for a registration that is under way. */
 const DEFAULT_STOP_WAIT_MS = 5_000;
 /** How long a stop waits for an interface to take the callback back. */
@@ -186,6 +193,9 @@ const DEVICE_CACHE_FILE = 'device_descriptions';
 const PARAMSET_CACHE_FILE = 'paramset_descriptions';
 
 /** Per-interface runtime bundle the central wires together. */
+/** What a check found out; `unsure`: it answers, but whether its events arrive is not known. */
+type InterfaceHealth = 'up' | 'lost' | 'unsure';
+
 interface InterfaceRuntime {
   readonly iface: Interface;
   readonly interfaceId: string;
@@ -205,6 +215,8 @@ interface InterfaceRuntime {
   registration: 'none' | 'held' | 'lost';
   /** The latest registration under way; settles, never rejects. */
   registering: Promise<void>;
+  /** When the CCU last took the callback (epoch ms). */
+  registeredAt: number;
   /** Its devices are in the registry (discovered, or from the cache). */
   discovered: boolean;
   /** A connection-check probe is under way. */
@@ -773,6 +785,7 @@ export class CentralUnit {
         released: false,
         registration: 'none',
         registering: Promise.resolve(),
+        registeredAt: this.now(),
         discovered: false,
         probing: false,
         refreshing: undefined,
@@ -1168,27 +1181,33 @@ export class CentralUnit {
   private async checkInterface(runtime: InterfaceRuntime): Promise<void> {
     if (runtime.probing || this.recovery?.isRecovering(runtime.interfaceId) === true) return;
     runtime.probing = true;
-    let lost: boolean;
+    let health: InterfaceHealth;
     try {
-      lost = await this.probeInterface(runtime);
+      health = await this.probeInterface(runtime);
     } finally {
       runtime.probing = false;
     }
-    if (lost) await this.recover(runtime, 'loss detected');
+    if (health === 'lost') await this.recover(runtime, 'loss detected');
+    // Told as lost only when this fails.
+    if (health === 'unsure') await this.refreshRuntime(runtime);
   }
 
-  /** Ping + liveness probe for one interface. Returns true on a detected loss. */
-  private async probeInterface(runtime: InterfaceRuntime): Promise<boolean> {
+  /** Ping + liveness probe for one interface. */
+  private async probeInterface(runtime: InterfaceRuntime): Promise<InterfaceHealth> {
     // It answers pings but sends nothing: it restarted and forgot the callback.
-    if (runtime.pingPong.isUnheard()) return true;
+    if (runtime.pingPong.isUnheard()) return 'lost';
     runtime.pingPong.beginCheck();
     const answers = await this.pingInterface(runtime);
     if (answers) runtime.pingPong.handleCheckAnswered();
-    if (!answers) return true;
-    // Without PONGs a quiet interface and a forgotten callback look the same: it answers.
-    if (!runtime.pingPong.sendsPongs) return false;
+    if (!answers) return 'lost';
+    const silent = runtime.pingPong.isSilent();
+    if (!runtime.pingPong.sendsPongs && !PONG_INTERFACES.has(runtime.iface)) {
+      // Without PONGs a quiet interface and a forgotten callback look the same.
+      const due = this.now() - runtime.registeredAt >= SILENT_RENEWAL_MS;
+      return silent && due ? 'unsure' : 'up';
+    }
     const callbackAlive = this.connectionState.isCallbackAlive(runtime.interfaceId);
-    return !callbackAlive || runtime.pingPong.isMismatch();
+    return !callbackAlive || silent || runtime.pingPong.isMismatch() ? 'lost' : 'up';
   }
 
   /** Whether the interface answers one of a few pings, each given more time. */
@@ -1246,6 +1265,11 @@ export class CentralUnit {
   public async refreshInterface(iface: Interface): Promise<boolean> {
     const runtime = [...this.runtimes.values()].find((candidate) => candidate.iface === iface);
     if (runtime === undefined) throw new Error(`refreshInterface: "${iface}" is not running`);
+    return this.refreshRuntime(runtime);
+  }
+
+  /** {@link refreshInterface}: one run at a time, shared by its callers. */
+  private refreshRuntime(runtime: InterfaceRuntime): Promise<boolean> {
     runtime.refreshing ??= this.refresh(runtime).finally(() => {
       runtime.refreshing = undefined;
     });
@@ -1360,9 +1384,12 @@ export class CentralUnit {
   }
 
   private async registerCallback(runtime: InterfaceRuntime): Promise<void> {
+    // Stopped while the interface was being asked: nothing would take it back.
+    this.assertNotReleased(runtime);
     runtime.values.registering();
     await runtime.client.initProxy();
     runtime.registration = 'held';
+    runtime.registeredAt = this.now();
     // Stopped meanwhile. The stop waits for this and takes it back; one that gave
     // up waiting does not, because a newer start may use the same address by now.
     this.assertNotReleased(runtime);

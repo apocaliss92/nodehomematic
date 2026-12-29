@@ -120,4 +120,17 @@ describe('central/connection/PingPongTracker unheard checks', () => {
     unanswered(t, 2);
     expect(t.isUnheard()).toBe(false);
   });
+
+  it('is silent after more checks without any event than PONGs may be missing', () => {
+    const t = new PingPongTracker({ mismatchThreshold: 4 });
+    unanswered(t, 4);
+    expect(t.isSilent()).toBe(false);
+    unanswered(t, 1);
+    expect(t.isSilent()).toBe(true);
+    t.handleEvent();
+    expect(t.isSilent()).toBe(false);
+    unanswered(t, 5);
+    t.reset();
+    expect(t.isSilent()).toBe(false);
+  });
 });

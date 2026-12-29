@@ -19,6 +19,8 @@ import { InMemoryStorageBackend } from '../../src/central/store/storage-backend.
 const HMIP = Interface.HMIP_RF;
 const RF = Interface.BIDCOS_RF;
 const GROUPS = Interface.VIRTUAL_DEVICES;
+/** The pace of the connection checks. */
+const CHECK_MS = 15_000;
 const STATE_A = { device: 'A1', channel: 1, parameter: 'STATE' };
 const REPORT_A = { device: 'A1', channel: 1, parameter: 'REPORT' };
 
@@ -530,7 +532,10 @@ describe('a value that could not be read', () => {
   it('ends a round when five channels in a row are refused, and goes on with the others', async () => {
     const a = await fakeInterface('A1', 0, 12);
     const built = rig({ ports: { [HMIP]: a.port } });
-    for (let n = 1; n <= 12; n += 1) a.setValueFault(`A1:${n}`, 'STATE', true);
+    for (let n = 1; n <= 12; n += 1) {
+      a.setValueFault(`A1:${n}`, 'STATE', true);
+      a.setValueFault(`A1:${n}`, 'LEVEL', true);
+    }
     await built.hm.start();
     a.readLog.length = 0;
     built.waits.pass();
@@ -574,24 +579,96 @@ describe('a unit that is slow or restarts', () => {
   });
 
   /** Checks with time for the PONG to arrive. */
-  async function check(built: Rig, times: number): Promise<void> {
+  async function check(built: Rig, times: number, waitMs = 30): Promise<void> {
     for (let i = 0; i < times; i += 1) {
       void built.central.connectionCheck();
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
     }
   }
 
-  it('is alive when it never sent a PONG and is quiet, however long', async () => {
-    let clock = 1_000_000;
-    const a = await fakeInterface('A1');
-    const built = rig({ ports: { [HMIP]: a.port }, now: () => clock });
-    a.mutePongs(true);
-    await built.hm.start();
-    await a.emitEvent('A1:1', 'LEVEL', 1);
-    for (let i = 0; i < 20; i += 1) {
-      clock += 14_000;
+  /** Checks at a steady pace, each looked at once it is over. */
+  async function pace(
+    built: Rig,
+    clock: { ms: number },
+    times: number,
+    stepMs = CHECK_MS,
+  ): Promise<void> {
+    for (let i = 0; i < times; i += 1) {
+      clock.ms += stepMs;
       await built.central.connectionCheck();
     }
+  }
+
+  /** An interface that is up, answers everything, and whose callbacks never arrive. */
+  async function deaf(iface: Interface) {
+    const clock = { ms: 1_000_000 };
+    const fake = await fakeInterface('A1');
+    fake.mutePongs(true);
+    const built = rig({ ports: { [iface]: fake.port }, now: () => clock.ms });
+    await built.hm.start();
+    built.waits.pass();
+    return { clock, fake, built };
+  }
+
+  it.each([HMIP, RF])('%s is lost when no PONG ever arrives, not even the first', async (iface) => {
+    const { clock, fake, built } = await deaf(iface);
+    fake.setStoredValue('A1:1', 'STATE', true);
+    await pace(built, clock, 15);
+    expect(built.told).toEqual([]);
+    await pace(built, clock, 1);
+    expect(built.told).toEqual([`${iface} RECONNECTING`, 'A1 STATE=true', `${iface} CONNECTED`]);
+    expect(built.hm.getValue(STATE_A)).toBe(true);
+  });
+
+  it('is lost for that as well when its checks are far apart', async () => {
+    const { clock, built } = await deaf(HMIP);
+    await pace(built, clock, 15, 60_000);
+    expect(built.told).toEqual([]);
+    await pace(built, clock, 1, 60_000);
+    expect(built.told).toEqual(['HmIP-RF RECONNECTING', 'HmIP-RF CONNECTED']);
+  });
+
+  it('is registered once per silence, not at every check, when it never delivers', async () => {
+    const { clock, fake, built } = await deaf(HMIP);
+    const reads = fake.callCount('getParamset');
+    await pace(built, clock, 240); // an hour
+    expect(fake.registrationCount).toBe(1 + 240 / 16);
+    expect(fake.callCount('getParamset') - reads).toBe(240 / 16);
+  });
+
+  it('is not lost when it is healthy but its first PONGs come late', async () => {
+    const { clock, fake, built } = await deaf(HMIP);
+    await pace(built, clock, 14);
+    fake.mutePongs(false);
+    for (let i = 0; i < 226; i += 1) {
+      clock.ms += CHECK_MS;
+      await check(built, 1, 5);
+    }
+    expect(built.told).toEqual([]);
+    expect(fake.registrationCount).toBe(1);
+  });
+
+  it('is registered and read again quietly when other interfaces never send a PONG', async () => {
+    const { clock, fake, built } = await deaf(GROUPS);
+    fake.setStoredValue('A1:1', 'STATE', true);
+    const quarter = Math.ceil((15 * 60_000) / CHECK_MS);
+    await pace(built, clock, quarter - 1);
+    expect(fake.registrationCount).toBe(1);
+    await pace(built, clock, 1);
+    expect(fake.registrationCount).toBe(2);
+    expect(built.told).toEqual(['A1 STATE=true']);
+    await pace(built, clock, 3 * quarter);
+    expect(fake.registrationCount).toBe(5);
+    expect(built.told).toEqual(['A1 STATE=true']);
+  });
+
+  it('is left alone when such an interface sends its events', async () => {
+    const { clock, fake, built } = await deaf(GROUPS);
+    for (let i = 0; i < 20; i += 1) {
+      await pace(built, clock, 10);
+      await fake.emitEvent('A1:1', 'LEVEL', 1);
+    }
+    expect(fake.registrationCount).toBe(1);
     expect(built.told).toEqual([]);
   });
 
@@ -682,6 +759,37 @@ describe('a stop', () => {
     await expect(hm.refreshInterface('HmIP-RF')).resolves.toBe(false);
     await stopped;
     expect(a.registrationCount).toBe(1);
+  });
+
+  it('during the first ping registers nothing when that is answered', async () => {
+    const a = await fakeInterface('A1');
+    const { hm } = rig({ ports: { [HMIP]: a.port }, rpcTimeoutMs: 5_000 });
+    a.holdNextPing();
+    const starting = expect(hm.start()).rejects.toThrow(/stopped/);
+    await vi.waitFor(() => expect(a.isPingHeld).toBe(true));
+    const stopped = hm.stop();
+    a.releasePing();
+    await starting;
+    await stopped;
+    expect(a.registrationCount).toBe(0);
+  });
+
+  it('during the first ping leaves the callback of a newer start alone', async () => {
+    const callbackPort = await freePort();
+    const a = await fakeInterface('A1');
+    const options = { ports: { [HMIP]: a.port }, callbackPort, rpcTimeoutMs: 5_000 };
+    const old = rig(options);
+    a.holdNextPing();
+    const starting = expect(old.hm.start()).rejects.toThrow(/stopped/);
+    await vi.waitFor(() => expect(a.isPingHeld).toBe(true));
+    await old.hm.stop();
+
+    const next = rig(options);
+    await next.hm.start();
+    a.releasePing();
+    await starting;
+    expect(a.registrationCount).toBe(1);
+    expect(a.lastRegistration).toBeDefined();
   });
 
   it('while the callback is being registered waits for that and takes it back', async () => {

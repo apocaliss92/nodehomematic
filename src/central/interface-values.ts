@@ -286,15 +286,15 @@ export class InterfaceValues {
     }
   }
 
-  /** `stop`: the interface does not answer, or is read anew. */
+  /** `read`: at least one value was; `stop`: the interface does not answer, or is read anew. */
   private async retryChannel(address: string): Promise<'read' | 'unread' | 'stop'> {
     const read = this.unread.get(address);
     if (read === undefined) return 'read';
     const { round } = this;
+    // A value the CCU sent meanwhile needs no read.
+    const missing = this.missing(read.values);
     let values: readonly DataPointKey[];
     try {
-      // A value the CCU sent meanwhile needs no read.
-      const missing = this.missing(read.values);
       values =
         missing.length === 0
           ? []
@@ -304,7 +304,7 @@ export class InterfaceValues {
     }
     if (round !== this.round) return 'stop';
     this.queue(address, values);
-    return values.length === 0 ? 'read' : 'unread';
+    return values.length === 0 || values.length < missing.length ? 'read' : 'unread';
   }
 
   // --- reading --------------------------------------------------------------

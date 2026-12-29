@@ -58,3 +58,51 @@ describe('InterfaceValues on an interface whose devices are silent', () => {
     expect(values.unreadValues()).toHaveLength(40);
   });
 });
+
+describe('InterfaceValues trying again slowly', () => {
+  /** Channels with a value that answers later and one that never does. */
+  function halfRead(address: string, channels: number): DeviceNode {
+    const node = device(address, channels);
+    const spec = parameterSpecFromData({ TYPE: 'BOOL', OPERATIONS: 5, FLAGS: 1 });
+    return {
+      ...node,
+      channels: node.channels.map((channel) => ({
+        ...channel,
+        parameters: new Map([
+          ['STATE', { VALUES: spec }],
+          ['BROKEN', { VALUES: spec }],
+        ]),
+      })),
+    };
+  }
+
+  it('goes on after a channel that gave some of its values but not all', async () => {
+    const registry = new DeviceRegistry();
+    registry.upsert(halfRead('A', 40));
+    registry.upsert(device('LOCK', 1));
+    const valueCache = new ValueCache();
+    let answering = false;
+    const refuse = () => Promise.reject(new Error('fault'));
+    const values = new InterfaceValues({
+      interfaceId: INTERFACE_ID,
+      client: {
+        getParamset: () => (answering ? Promise.resolve({ STATE: true }) : refuse()),
+        getValue: refuse,
+      },
+      registry,
+      valueCache,
+      eventBus: new EventBus(),
+      now: () => 0,
+      sleep: () => Promise.resolve(),
+      answers: () => Promise.resolve(true),
+    });
+    await values.reread(() => undefined);
+    await values.retryUnread();
+    expect(values.unreadValues()).toHaveLength(81);
+
+    answering = true;
+    await values.tryUnread();
+    expect(values.unreadValues()).toHaveLength(40);
+    expect(values.unreadValues().every(({ parameter }) => parameter === 'BROKEN')).toBe(true);
+  });
+});
