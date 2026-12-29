@@ -15,13 +15,19 @@ import { Field } from './fields.js';
 
 /** LOCK_STATE / LOCK_TARGET_LEVEL value: locked. */
 const LOCK_LOCKED = 'LOCKED';
-/** LOCK_TARGET_LEVEL value: unlocked. */
+/** LOCK_STATE / LOCK_TARGET_LEVEL value: unlocked. */
 const LOCK_UNLOCKED = 'UNLOCKED';
 /** LOCK_TARGET_LEVEL value: open (latch released). */
 const LOCK_OPEN = 'OPEN';
 
 export class IpLockEntity extends CustomEntity {
   public readonly kind = 'lock';
+
+  /** True when LOCK_STATE says locked or unlocked; false while it is unknown. */
+  public get isKnown(): boolean {
+    const state = this.dp(Field.LOCK_STATE)?.value;
+    return state === LOCK_LOCKED || state === LOCK_UNLOCKED;
+  }
 
   /** True when LOCK_STATE reads 'LOCKED'. */
   public get isLocked(): boolean {
@@ -47,9 +53,14 @@ export class IpLockEntity extends CustomEntity {
 export class RfLockEntity extends CustomEntity {
   public readonly kind = 'lock';
 
-  /** True when the boolean STATE is not `true` (false = locked). */
+  /** True when STATE was read; false while it is unknown. */
+  public get isKnown(): boolean {
+    return typeof this.dp(Field.STATE)?.value === 'boolean';
+  }
+
+  /** True when STATE reads `false` (= locked). An unknown STATE is not a locked door. */
   public get isLocked(): boolean {
-    return this.dp(Field.STATE)?.value !== true;
+    return this.dp(Field.STATE)?.value === false;
   }
 
   /** Lock the door (STATE = false). */

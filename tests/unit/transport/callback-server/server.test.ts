@@ -1,3 +1,4 @@
+import { connect } from 'node:net';
 import { describe, it, expect, afterEach } from 'vitest';
 import { request } from 'undici';
 import { CallbackServer } from '../../../../src/transport/callback-server/server.js';
@@ -176,5 +177,28 @@ describe('CallbackServer — lifecycle', () => {
     server = new CallbackServer({ host: '127.0.0.1', port: 0, onEvent: (): void => {} });
     await server.start();
     expect(server.port).toBeGreaterThan(0);
+  });
+});
+
+describe('CallbackServer — stop', () => {
+  it('is quiet on a server that never got its port', async () => {
+    server = new CallbackServer({ host: '127.0.0.1', port: 0, onEvent: () => {} });
+    await server.start();
+    const second = new CallbackServer({ host: '127.0.0.1', port: server.port, onEvent: () => {} });
+    await expect(second.start()).rejects.toThrow(/EADDRINUSE/);
+    await expect(second.stop()).resolves.toBeUndefined();
+  });
+
+  it('does not wait for a peer that never finishes its request', async () => {
+    const stuck = new CallbackServer({ host: '127.0.0.1', port: 0, onEvent: () => {} });
+    await stuck.start();
+    const socket = connect(stuck.port, '127.0.0.1');
+    socket.on('error', () => {});
+    await new Promise<void>((resolve) => {
+      socket.write('POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n', () => resolve());
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await expect(stuck.stop()).resolves.toBeUndefined();
+    socket.destroy();
   });
 });

@@ -31,6 +31,7 @@ export class ConnectionStateTracker {
   private readonly states = new Map<string, ClientState>();
   private readonly issues = new Map<string, Set<ConnectionIssue>>();
   private readonly lastEventAt = new Map<string, number>();
+  private readonly registeredAt = new Map<string, number>();
 
   public constructor(options: ConnectionStateTrackerOptions = {}) {
     this.eventBus = options.eventBus;
@@ -86,6 +87,11 @@ export class ConnectionStateTracker {
     this.lastEventAt.set(interfaceId, at);
   }
 
+  /** Record that the callback was registered (again): silence counts from here. */
+  public recordRegistration(interfaceId: string): void {
+    this.registeredAt.set(interfaceId, this.now());
+  }
+
   /** Time of the latest inbound event recorded for an interface, or `undefined`. */
   public getLastEventAt(interfaceId: string): number | undefined {
     return this.lastEventAt.get(interfaceId);
@@ -94,7 +100,7 @@ export class ConnectionStateTracker {
   /**
    * True if the callback channel is considered alive: either no event has been
    * recorded yet (we have no evidence of silence) or the elapsed time since the
-   * last event is within the warn interval.
+   * last event, or since a later registration, is within the warn interval.
    */
   public isCallbackAlive(
     interfaceId: string,
@@ -103,6 +109,6 @@ export class ConnectionStateTracker {
   ): boolean {
     const last = this.lastEventAt.get(interfaceId);
     if (last === undefined) return true;
-    return now - last <= warnIntervalMs;
+    return now - Math.max(last, this.registeredAt.get(interfaceId) ?? last) <= warnIntervalMs;
   }
 }

@@ -9,8 +9,8 @@
  *  - cache loading + warm start (rebuild the graph from disk without RPC);
  *  - discovery (paramset descriptions + JSON-RPC name/room merge);
  *  - wiring CCU callbacks → value cache + typed {@link EventBus};
- *  - connection health: per-interface ping/pong, callback liveness, periodic
- *    connection-check, and staged {@link ConnectionRecovery} on loss;
+ *  - connection health, each interface on its own: ping/pong, callback liveness,
+ *    periodic connection-check, and staged {@link ConnectionRecovery} on loss;
  *  - the Phase 3 read surface: {@link CentralUnit.registry},
  *    {@link CentralUnit.eventBus}, {@link CentralUnit.getValue},
  *    {@link CentralUnit.setValue}, {@link CentralUnit.devices}.
@@ -19,14 +19,17 @@
  */
 
 import { connect, type Socket } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   Interface,
   INTERFACE_PORTS,
   INTERFACE_REMOTE_PATH,
+  ParameterType,
   ParamsetKey,
 } from '../support/constants.js';
+import { CircuitBreakerOpenError, NoConnectionError, TimeoutError } from '../support/errors.js';
 import type { ParameterData } from '../transport/xmlrpc/types.js';
-import { makeDpk, type DataPointKey } from '../support/dpk.js';
+import { dpkToUniqueId, makeDpk, type DataPointKey } from '../support/dpk.js';
 import { ClientState } from '../transport/resilience/state-machine.js';
 import { InterfaceClient } from '../transport/interface-client.js';
 import { JsonRpcClient } from '../transport/jsonrpc/client.js';
@@ -43,7 +46,7 @@ import {
   ParamsetDescriptionCache,
   type LoadResult,
 } from './store/description-cache.js';
-import { ValueCache } from './store/value-cache.js';
+import { ValueCache, type CachedValue } from './store/value-cache.js';
 import {
   FileStorageBackend,
   InMemoryStorageBackend,
@@ -54,7 +57,11 @@ import { HubFetcher } from './hub/hub-fetcher.js';
 import type { DeviceNode } from './graph.js';
 import { ConnectionStateTracker } from './connection/connection-state.js';
 import { PingPongTracker } from './connection/ping-pong.js';
-import { ConnectionRecovery, type RecoveryHooks } from './connection/recovery.js';
+import {
+  ConnectionRecovery,
+  type RecoveryHooks,
+  type RecoverySleep,
+} from './connection/recovery.js';
 import { Scheduler } from './connection/scheduler.js';
 import { CallbackRouter } from './callback-router.js';
 
@@ -139,7 +146,7 @@ export interface CentralUnitOptions {
   /** Injectable clock. */
   readonly now?: () => number;
   /** Injectable recovery sleep (tests pass a near-immediate stub). */
-  readonly recoverySleep?: (ms: number) => Promise<void>;
+  readonly recoverySleep?: RecoverySleep;
   /**
    * Injectable TCP reachability probe for an interface id (defaults to opening a
    * real socket to host:interfacePort). Tests inject one targeting the fake
@@ -172,7 +179,33 @@ interface InterfaceRuntime {
   readonly pingPong: PingPongTracker;
   /** Monotonic counter producing unique ping tokens. */
   pingSeq: number;
+  /** The CCU accepted our callback for this interface at least once. */
+  registered: boolean;
+  /** Its devices are in the registry (discovered, or from the cache). */
+  discovered: boolean;
+  /** A connection-check probe is under way. */
+  probing: boolean;
+  /** The refresh under way, shared by its callers. */
+  refreshing: Promise<boolean> | undefined;
+  /** The values held when the callback was last registered: old until read again. */
+  heldBefore: ReadonlyMap<string, CachedValue>;
 }
+
+/** A value that could not be read back, and how. */
+interface UnreadValue {
+  readonly dpk: DataPointKey;
+  /** `false`: the CCU only ever sends it as an event, so no read was tried. */
+  readonly readable: boolean;
+}
+
+/** The default recovery wait: ends early, leaving no timer, when it is aborted. */
+const abortableSleep: RecoverySleep = async (ms, signal) => {
+  try {
+    await delay(ms, undefined, { signal });
+  } catch {
+    // aborted: the wait is no longer needed
+  }
+};
 
 /** Snapshot of one interface's connection health. */
 export interface ConnectionInfo {
@@ -193,7 +226,7 @@ export class CentralUnit {
   private readonly now: () => number;
   private readonly connectionCheckMs: number;
   private readonly valueRefreshMs: number;
-  private readonly recoverySleep: (ms: number) => Promise<void>;
+  private readonly recoverySleep: RecoverySleep;
   private readonly tcpProbe: (interfaceId: string) => Promise<boolean>;
   private readonly fetchInitialValues: boolean;
   private readonly logger: CentralLogger;
@@ -218,8 +251,11 @@ export class CentralUnit {
   private router: CallbackRouter | undefined;
   private recovery: ConnectionRecovery | undefined;
   private details: DeviceDetails | undefined;
-  private warmStarted = false;
   private started = false;
+  /** Counts starts and stops, so an unfinished start knows it was overtaken. */
+  private run = 0;
+  /** The latest start; a following one waits until it is unwound. */
+  private starting: Promise<void> = Promise.resolve();
 
   public constructor(private readonly options: CentralUnitOptions) {
     this.centralName = options.centralName;
@@ -232,7 +268,7 @@ export class CentralUnit {
     this.now = options.now ?? Date.now;
     this.connectionCheckMs = options.timings?.connectionCheckMs ?? DEFAULT_CONNECTION_CHECK_MS;
     this.valueRefreshMs = options.timings?.valueRefreshMs ?? DEFAULT_VALUE_REFRESH_MS;
-    this.recoverySleep = options.recoverySleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.recoverySleep = options.recoverySleep ?? abortableSleep;
     this.tcpProbe = options.tcpProbe ?? ((id) => this.defaultTcpCheck(id));
     this.fetchInitialValues = options.fetchInitialValues ?? true;
     this.logger = options.logger ?? NOOP_LOGGER;
@@ -483,74 +519,141 @@ export class CentralUnit {
 
   // --- lifecycle ------------------------------------------------------------
 
-  /** Start the central: load caches, init proxies, discover, schedule, ready. */
+  /**
+   * Start the central: load caches, connect the interfaces, discover, read the
+   * values, schedule, ready. Goes on with the interfaces that answer; the others
+   * are handed to the recovery. Rejects, with everything it opened released, when
+   * none answers.
+   */
   public async start(): Promise<void> {
     if (this.started) return;
     this.started = true;
+    this.run += 1;
+    this.starting = this.startRun(this.run, this.starting);
+    await this.starting;
+  }
 
+  private async startRun(run: number, previous: Promise<void>): Promise<void> {
+    // An earlier start that was stopped half-way still holds the callback port.
+    await previous.catch(() => undefined);
+    try {
+      const silent = await this.open(run);
+      await this.bus.publish({ type: 'ready' });
+      for (const runtime of silent) void this.recover(runtime, 'no answer at start');
+    } catch (error: unknown) {
+      if (this.run === run) this.started = false;
+      await this.release();
+      throw error;
+    }
+  }
+
+  /** Bring everything up; resolves the interfaces that did not answer. */
+  private async open(run: number): Promise<InterfaceRuntime[]> {
     const cacheLoaded = await this.loadCaches();
-    this.warmStarted = this.cacheEnabled && cacheLoaded;
+    this.assertCurrent(run);
 
     this.buildRuntimes();
     this.buildJsonRpc();
     await this.startCallbackServer();
+    this.assertCurrent(run);
     this.buildRecovery();
     this.buildRouter();
 
-    for (const runtime of this.runtimes.values()) {
-      await runtime.client.initProxy();
+    const runtimes = [...this.runtimes.values()];
+    const failures = new Map<InterfaceRuntime, Error>();
+    await Promise.all(
+      runtimes.map(async (runtime) => {
+        try {
+          await this.connectInterface(runtime);
+        } catch (error: unknown) {
+          failures.set(runtime, toError(error));
+        }
+      }),
+    );
+    this.assertCurrent(run);
+
+    if (cacheLoaded) await this.rebuildFromCache();
+    await this.runFullDiscovery(runtimes, failures);
+    this.assertCurrent(run);
+
+    const up = runtimes.filter((runtime) => !failures.has(runtime));
+    const [firstFailure] = failures.values();
+    if (up.length === 0 && firstFailure !== undefined) throw firstFailure;
+
+    if (this.fetchInitialValues) await this.seedInitialValues(up);
+    this.assertCurrent(run);
+
+    for (const runtime of up) {
       this.connectionState.setState(runtime.interfaceId, ClientState.CONNECTED);
     }
-
-    if (this.warmStarted) {
-      this.rebuildFromCache();
-    } else {
-      await this.runFullDiscovery();
-    }
-
-    if (this.fetchInitialValues) {
-      await this.seedInitialValues();
-    }
-
     this.registerSchedulerJobs();
     this.scheduler.start();
+    return [...failures.keys()];
+  }
 
-    await this.bus.publish({ type: 'ready' });
+  private assertCurrent(run: number): void {
+    if (this.run !== run) throw new NoConnectionError('stopped while starting');
   }
 
   /** Stop the central: persist caches, tear down transport + server + session. */
   public async stop(): Promise<void> {
     if (!this.started) return;
     this.started = false;
+    this.run += 1;
 
     this.scheduler.stop();
     this.recovery?.stop();
+    try {
+      await this.saveCaches();
+    } finally {
+      await this.release();
+      this.bus.clear();
+    }
+  }
 
-    await this.saveCaches();
+  /**
+   * Close everything a start opened, however far it got. Values and devices go
+   * too: a later start must not serve what was read before it.
+   */
+  private async release(): Promise<void> {
+    this.scheduler.stop();
+    this.recovery?.stop();
 
-    for (const runtime of this.runtimes.values()) {
-      try {
-        await runtime.client.deinitProxy();
-      } catch {
-        // best-effort teardown
-      }
-      this.connectionState.setState(runtime.interfaceId, ClientState.DISCONNECTED);
-    }
+    const runtimes = [...this.runtimes.values()];
+    await Promise.all(
+      runtimes.map(async ({ registered, interfaceId, client }) => {
+        const state = this.connectionState.getState(interfaceId);
+        const away = state === ClientState.RECONNECTING || state === ClientState.FAILED;
+        this.connectionState.setState(interfaceId, ClientState.DISCONNECTED);
+        // An interface that is away cannot take the callback back; asking it would only wait.
+        if (!registered || away) return;
+        try {
+          await client.deinitProxy();
+        } catch {
+          // best-effort teardown
+        }
+      }),
+    );
 
-    if (this.session !== undefined) {
-      try {
-        await this.session.logout();
-      } catch {
-        // best-effort logout
-      }
+    try {
+      await this.session?.logout();
+    } catch {
+      // best-effort logout
     }
-    if (this.jsonClient !== undefined) {
-      await this.jsonClient.close();
-    }
-    if (this.callbackServer !== undefined) {
-      await this.callbackServer.stop();
-    }
-    this.bus.clear();
+    await this.jsonClient?.close();
+    await this.callbackServer?.stop();
+
+    this.runtimes.clear();
+    this.ifaceById.clear();
+    this.registryStore.clear();
+    this.valueCache.clear();
+    this.session = undefined;
+    this.jsonClient = undefined;
+    this.webUi = undefined;
+    this.callbackServer = undefined;
+    this.router = undefined;
+    this.recovery = undefined;
+    this.details = undefined;
   }
 
   // --- construction helpers -------------------------------------------------
@@ -601,7 +704,18 @@ export class CentralUnit {
       const client = this.makeInterfaceClientFn(iface);
       const interfaceId = client.interfaceId;
       const pingPong = new PingPongTracker({ now: this.now });
-      this.runtimes.set(interfaceId, { iface, interfaceId, client, pingPong, pingSeq: 0 });
+      this.runtimes.set(interfaceId, {
+        iface,
+        interfaceId,
+        client,
+        pingPong,
+        pingSeq: 0,
+        registered: false,
+        discovered: false,
+        probing: false,
+        refreshing: undefined,
+        heldBefore: new Map(),
+      });
       this.ifaceById.set(interfaceId, iface);
     }
   }
@@ -668,6 +782,11 @@ export class CentralUnit {
       doReconnect: (id) => this.doReconnect(id),
       reloadData: (id) => this.reloadData(id),
       hasExistingClient: (id) => this.runtimes.has(id),
+      restored: (id) => this.onRestored(id),
+      gaveUp: (id) =>
+        this.connectionState.setState(id, ClientState.FAILED, 'recovery failed, still trying'),
+      attemptFailed: (id, error) =>
+        this.logger.debug(`recovery of ${id} failed, trying again: ${String(error)}`),
     };
     this.recovery = new ConnectionRecovery({
       eventBus: this.bus,
@@ -711,31 +830,59 @@ export class CentralUnit {
 
   // --- discovery ------------------------------------------------------------
 
-  /** Warm path: rebuild devices from the loaded caches without any RPC. */
-  private rebuildFromCache(): void {
+  /** Warm path: rebuild the devices of every cached interface without any RPC. */
+  private async rebuildFromCache(): Promise<void> {
     for (const runtime of this.runtimes.values()) {
       const nodes = warmStart({
         interfaceId: runtime.interfaceId,
         deviceCache: this.deviceCache,
         paramsetCache: this.paramsetCache,
       });
+      // Not in the cache: it never answered while the cache was written.
+      if (nodes.length === 0) continue;
+      runtime.discovered = true;
       this.upsertNodes(nodes);
-      void this.publishCreated(nodes);
+      await this.publishCreated(nodes);
     }
   }
 
-  /** Cold path: run full discovery (paramsets + JSON-RPC details) per interface. */
-  private async runFullDiscovery(): Promise<void> {
+  /**
+   * Cold path: run full discovery (paramsets + JSON-RPC details) for each
+   * interface that answers and is not known yet. One that goes away meanwhile
+   * joins `failures`.
+   */
+  private async runFullDiscovery(
+    runtimes: readonly InterfaceRuntime[],
+    failures: Map<InterfaceRuntime, Error>,
+  ): Promise<void> {
+    const unknown = runtimes.filter((runtime) => !runtime.discovered && !failures.has(runtime));
+    if (unknown.length === 0) return;
     this.details = await this.fetchDetails();
-    for (const runtime of this.runtimes.values()) {
+    for (const runtime of unknown) {
+      try {
+        await this.publishCreated(await this.discoverAll(runtime));
+      } catch (error: unknown) {
+        failures.set(runtime, toError(error));
+      }
+    }
+  }
+
+  /** Discover every device of one interface; a half-done discovery is not kept. */
+  private async discoverAll(runtime: InterfaceRuntime): Promise<readonly DeviceNode[]> {
+    try {
       const nodes = await discoverInterface({
         source: runtime.client,
         deviceCache: this.deviceCache,
         paramsetCache: this.paramsetCache,
         ...(this.details !== undefined ? { details: this.details } : {}),
       });
+      runtime.discovered = true;
       this.upsertNodes(nodes);
-      await this.publishCreated(nodes);
+      return nodes;
+    } catch (error: unknown) {
+      this.deviceCache.removeInterface(runtime.interfaceId);
+      this.paramsetCache.removeInterface(runtime.interfaceId);
+      throw error;
     }
   }
 
@@ -749,9 +896,9 @@ export class CentralUnit {
    * throws because of seeding. Runs with bounded concurrency to avoid flooding
    * the CCU with hundreds of simultaneous calls.
    */
-  private async seedInitialValues(): Promise<void> {
+  private async seedInitialValues(runtimes: readonly InterfaceRuntime[]): Promise<void> {
     const tasks: Array<() => Promise<number>> = [];
-    for (const runtime of this.runtimes.values()) {
+    for (const runtime of runtimes) {
       for (const node of this.registryStore.getAll()) {
         if (node.interfaceId !== runtime.interfaceId) continue;
         for (const channel of node.channels) {
@@ -786,6 +933,8 @@ export class CentralUnit {
       const receivedAt = this.now();
       for (const [parameter, rawValue] of Object.entries(values)) {
         const dpk = makeDpk(runtime.interfaceId, channelAddress, ParamsetKey.VALUES, parameter);
+        // Only a push can have filled it since the start: it is newer than this answer.
+        if (this.valueCache.get(dpk) !== undefined) continue;
         this.valueCache.add(dpk, rawValue, receivedAt);
         await this.bus.publish({
           type: 'valueReceived',
@@ -908,48 +1057,103 @@ export class CentralUnit {
   }
 
   /**
-   * One connection-check pass: ping each interface (recording the token) and
-   * verify callback liveness; on a detected loss, trigger recovery and suspend
-   * the other scheduler jobs until recovery completes.
+   * One connection-check pass over all interfaces at once, each on its own: ping
+   * it (recording the token), verify callback liveness and, on a detected loss,
+   * recover it. An interface that is still being probed or recovered is left to
+   * that. Resolves when every interface is through, recovery included.
    */
   public async connectionCheck(): Promise<void> {
-    for (const runtime of this.runtimes.values()) {
-      const lost = await this.probeInterface(runtime);
-      if (lost) {
-        await this.triggerRecovery(runtime.interfaceId);
-      }
+    await Promise.all([...this.runtimes.values()].map((runtime) => this.checkInterface(runtime)));
+  }
+
+  private async checkInterface(runtime: InterfaceRuntime): Promise<void> {
+    if (runtime.probing || this.recovery?.isRecovering(runtime.interfaceId) === true) return;
+    runtime.probing = true;
+    let lost: boolean;
+    try {
+      lost = await this.probeInterface(runtime);
+    } finally {
+      runtime.probing = false;
     }
+    if (lost) await this.recover(runtime, 'loss detected');
   }
 
   /** Ping + liveness probe for one interface. Returns true on a detected loss. */
   private async probeInterface(runtime: InterfaceRuntime): Promise<boolean> {
+    const answers = await this.pingInterface(runtime);
+    const callbackAlive = this.connectionState.isCallbackAlive(runtime.interfaceId);
+    return !answers || !callbackAlive || runtime.pingPong.isMismatch();
+  }
+
+  /** Whether the interface answers a ping right now. */
+  private async pingInterface(runtime: InterfaceRuntime): Promise<boolean> {
     // The token MUST be the exact callerId sent to the CCU: the CCU echoes it
     // back verbatim as the PONG event's value, which the router reconciles
     // against the recorded token. Recording the bare seq while sending
     // `${interfaceId}#${seq}` would make every pong "unknown" → a false loss.
     const token = `${runtime.interfaceId}#${runtime.pingSeq++}`;
     runtime.pingPong.handleSendPing(token);
-    let pingOk = false;
     try {
-      pingOk = await runtime.client.ping(token);
+      return await runtime.client.ping(token);
     } catch {
-      pingOk = false;
+      return false;
     }
-    const callbackAlive = this.connectionState.isCallbackAlive(runtime.interfaceId);
-    return !pingOk || !callbackAlive || runtime.pingPong.isMismatch();
   }
 
-  private async triggerRecovery(interfaceId: string): Promise<void> {
-    if (this.recovery === undefined) return;
+  /** Tell an interface as lost and recover it; {@link onRestored} tells it back. */
+  private async recover(runtime: InterfaceRuntime, reason: string): Promise<void> {
+    const { interfaceId } = runtime;
+    // Stopped (or started anew) while the loss was being found out.
+    if (this.recovery === undefined || this.runtimes.get(interfaceId) !== runtime) return;
     this.scheduler.pauseAllExcept(CONNECTION_CHECK_JOB);
-    this.connectionState.setState(interfaceId, ClientState.RECONNECTING, 'loss detected');
-    const recovered = await this.recovery.recover(interfaceId);
-    if (recovered) {
-      this.connectionState.setState(interfaceId, ClientState.CONNECTED, 'recovered');
-      this.scheduler.resume();
-    } else {
-      this.connectionState.setState(interfaceId, ClientState.FAILED, 'recovery failed');
+    this.connectionState.setState(interfaceId, ClientState.RECONNECTING, reason);
+    await this.recovery.recover(interfaceId);
+  }
+
+  /** The interface is registered and its values were read: tell it, unless it never was away. */
+  private onRestored(interfaceId: string): void {
+    if (this.connectionState.getState(interfaceId) === ClientState.CONNECTED) return;
+    this.connectionState.setState(interfaceId, ClientState.CONNECTED, 'recovered');
+    this.scheduler.resume();
+  }
+
+  /** Whether the interface is one of the configured ones. */
+  public hasInterface(iface: Interface): boolean {
+    return this.interfaces.includes(iface);
+  }
+
+  /**
+   * Ping an interface, register the callback again and re-read its values, now.
+   * Resolves `false` when any of it failed; an interface that is not up after it
+   * is told as lost and recovered. Calls made meanwhile share the run.
+   */
+  public async refreshInterface(iface: Interface): Promise<boolean> {
+    const runtime = [...this.runtimes.values()].find((candidate) => candidate.iface === iface);
+    if (runtime === undefined) throw new Error(`refreshInterface: "${iface}" is not running`);
+    runtime.refreshing ??= this.refresh(runtime).finally(() => {
+      runtime.refreshing = undefined;
+    });
+    return runtime.refreshing;
+  }
+
+  private async refresh(runtime: InterfaceRuntime): Promise<boolean> {
+    const { recovery } = this;
+    if (recovery === undefined) return false;
+    try {
+      if (await this.pingInterface(runtime)) return await recovery.bringUp(runtime.interfaceId);
+    } catch (error: unknown) {
+      this.logger.debug(`refresh of ${runtime.interfaceId} failed: ${String(error)}`);
     }
+    if (!recovery.isRecovering(runtime.interfaceId)) void this.recover(runtime, 'refresh failed');
+    return false;
+  }
+
+  /** The state of every configured interface, in the configured order. */
+  public connections(): Array<{ readonly interfaceId: string; readonly state: ClientState }> {
+    return [...this.runtimes.keys()].map((interfaceId) => ({
+      interfaceId,
+      state: this.connectionState.getState(interfaceId),
+    }));
   }
 
   // --- recovery hooks -------------------------------------------------------
@@ -996,16 +1200,31 @@ export class CentralUnit {
     }
   }
 
+  /** First contact with an interface at start: does it answer, and does it take our callback? */
+  private async connectInterface(runtime: InterfaceRuntime): Promise<void> {
+    // `init` may take long on a busy CCU, a ping may not: it finds a silent one early.
+    await runtime.client.ping(runtime.interfaceId);
+    await this.registerCallback(runtime);
+  }
+
+  private async registerCallback(runtime: InterfaceRuntime): Promise<void> {
+    runtime.heldBefore = new Map(this.valueCache.entries());
+    await runtime.client.initProxy();
+    runtime.registered = true;
+    runtime.pingPong.reset();
+    this.connectionState.recordRegistration(runtime.interfaceId);
+  }
+
   private async doReconnect(interfaceId: string): Promise<void> {
-    const runtime = this.runtimes.get(interfaceId);
-    if (runtime === undefined) return;
+    const runtime = this.requireRuntime(interfaceId);
     try {
       await runtime.client.deinitProxy();
     } catch {
       // ignore: deinit may fail if the CCU forgot us; init below re-establishes.
     }
-    await runtime.client.initProxy();
-    runtime.pingPong.reset();
+    // Stopped meanwhile: do not leave a registration behind.
+    this.requireRuntime(interfaceId);
+    await this.registerCallback(runtime);
     // The CCU answers again (it may have rebooted and wiped every session): the
     // next JSON-RPC call logs in at once instead of waiting out the backoff, and
     // re-validates the session it holds before reusing it.
@@ -1013,60 +1232,111 @@ export class CentralUnit {
     this.session?.markStale();
   }
 
-  private async reloadData(interfaceId: string): Promise<void> {
-    // Re-sync values only (descriptions stay in cache). Best-effort: re-fetch
-    // the latest value for each known data point on this interface so the value
-    // cache is fresh after a reconnect.
+  /** The runtime of an interface, or a rejection once the central was stopped. */
+  private requireRuntime(interfaceId: string): InterfaceRuntime {
     const runtime = this.runtimes.get(interfaceId);
-    if (runtime === undefined) return;
+    if (runtime === undefined || !this.started) {
+      throw new NoConnectionError(`${interfaceId} is stopped`);
+    }
+    return runtime;
+  }
+
+  /**
+   * Make what is known of an interface true again after its callback was
+   * registered: discover it if it never answered before, then re-read its values.
+   * Resolves whether every value was read; rejects when the interface went away.
+   */
+  private async reloadData(interfaceId: string): Promise<boolean> {
+    const runtime = this.requireRuntime(interfaceId);
+    if (!runtime.discovered) {
+      await this.refreshDetails();
+      const nodes = await this.discoverAll(runtime);
+      for (const { address } of nodes) await this.bus.publish({ type: 'deviceAdded', address });
+      await this.publishCreated(nodes);
+    }
+
+    const unread = await this.rereadValues(runtime);
+    if (unread.length === 0) return true;
+    // A fault per value and an interface that is going down look the same from here.
+    if (!(await this.pingInterface(runtime))) {
+      throw new NoConnectionError(`${interfaceId} went away while its values were read`);
+    }
+    for (const { dpk } of unread) await this.giveUpValue(runtime, dpk);
+    return !unread.some(({ readable }) => readable);
+  }
+
+  /**
+   * Re-read every VALUES state of an interface, one call at a time, and publish
+   * each like the read at start: the data points take it, and the facade tells
+   * only what changed. Resolves the values that are not known to be current.
+   */
+  private async rereadValues(runtime: InterfaceRuntime): Promise<UnreadValue[]> {
+    const unread: UnreadValue[] = [];
+    for (const { dpk, readable } of this.stateValuesOf(runtime.interfaceId)) {
+      this.requireRuntime(runtime.interfaceId);
+      if (!readable) {
+        if (this.valueCache.get(dpk) !== undefined) unread.push({ dpk, readable });
+        continue;
+      }
+      const known = this.valueCache.get(dpk);
+      let value: unknown;
+      try {
+        value = await runtime.client.getValue(dpk.channelAddress, dpk.parameter);
+      } catch (error: unknown) {
+        if (isConnectionLoss(error) && !(await this.pingInterface(runtime))) throw error;
+        unread.push({ dpk, readable });
+        continue;
+      }
+      // The CCU pushed this value while it was being read: the push is newer.
+      if (this.valueCache.get(dpk) !== known) continue;
+      const receivedAt = this.now();
+      this.valueCache.add(dpk, value, receivedAt);
+      await this.bus.publish({ type: 'valueReceived', dpk, value, receivedAt, origin: 'seed' });
+    }
+    return unread;
+  }
+
+  /** The VALUES parameters of an interface that are a state; a key press (ACTION) is none. */
+  private stateValuesOf(interfaceId: string): UnreadValue[] {
+    const values: UnreadValue[] = [];
     for (const node of this.registryStore.getAll()) {
       if (node.interfaceId !== interfaceId) continue;
       for (const channel of node.channels) {
-        const valuesParams = channel.parameters;
-        for (const [parameter, specs] of valuesParams) {
-          if (specs.VALUES === undefined || !specs.VALUES.readable) continue;
-          const dpk = makeDpkValues(interfaceId, channel.address, parameter);
-          const known = this.valueCache.get(dpk);
-          try {
-            const value = (await runtime.client.getValue(
-              channel.address,
-              parameter,
-            )) as XmlRpcValue;
-            // The CCU pushed this value while it was being read: the push is newer.
-            if (this.valueCache.get(dpk) !== known) continue;
-            const receivedAt = this.now();
-            this.valueCache.add(dpk, value, receivedAt);
-            // A read-back like the one at start: the data points take it, and the facade tells
-            // only what changed while the link was down.
-            await this.bus.publish({
-              type: 'valueReceived',
-              dpk,
-              value,
-              receivedAt,
-              origin: 'seed',
-            });
-          } catch {
-            // skip unreadable / transient failures during re-sync
-          }
+        for (const [parameter, { VALUES: spec }] of channel.parameters) {
+          if (spec === undefined || spec.type === ParameterType.ACTION) continue;
+          const dpk = makeDpk(interfaceId, channel.address, ParamsetKey.VALUES, parameter);
+          values.push({ dpk, readable: spec.readable });
         }
       }
     }
+    return values;
   }
+
+  /** Forget a value that could not be read again, unless it was pushed since the registration. */
+  private async giveUpValue(runtime: InterfaceRuntime, dpk: DataPointKey): Promise<void> {
+    if (this.valueCache.get(dpk) !== runtime.heldBefore.get(dpkToUniqueId(dpk))) return;
+    this.valueCache.delete(dpk);
+    await this.bus.publish({ type: 'valueUnread', dpk, at: this.now() });
+  }
+}
+
+function toError(error: unknown): Error {
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+/** A failure of the way to the CCU, as opposed to a fault the CCU answered with. */
+function isConnectionLoss(error: unknown): boolean {
+  return (
+    error instanceof NoConnectionError ||
+    error instanceof TimeoutError ||
+    error instanceof CircuitBreakerOpenError
+  );
 }
 
 /** Address of the device owning a channel address (`DEV:idx` → `DEV`). */
 function deviceAddressOf(channelAddress: string): string {
   const colon = channelAddress.lastIndexOf(':');
   return colon === -1 ? channelAddress : channelAddress.slice(0, colon);
-}
-
-/** Build a VALUES dpk (used during value re-sync). */
-function makeDpkValues(
-  interfaceId: string,
-  channelAddress: string,
-  parameter: string,
-): DataPointKey {
-  return { interfaceId, channelAddress, paramsetKey: ParamsetKey.VALUES, parameter };
 }
 
 /**

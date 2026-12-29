@@ -59,8 +59,13 @@ export class XmlRpcClient {
   /**
    * Invoke an XML-RPC method with positional params and return the parsed
    * result. Throws a typed error on fault, empty body, or transport failure.
+   * `timeoutMs` replaces the client's own timeout for this call.
    */
-  public async call(method: string, params: readonly XmlRpcValue[]): Promise<XmlRpcValue> {
+  public async call(
+    method: string,
+    params: readonly XmlRpcValue[],
+    timeoutMs: number = this.options.timeoutMs,
+  ): Promise<XmlRpcValue> {
     const body = serializeMethodCall(method, params);
 
     const headers: Record<string, string> = {
@@ -72,7 +77,7 @@ export class XmlRpcClient {
     }
 
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.options.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     let raw: Buffer;
     try {

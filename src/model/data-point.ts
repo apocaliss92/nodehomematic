@@ -132,6 +132,18 @@ export class GenericDataPoint {
     return { changed, prev, next };
   }
 
+  /** The value is no longer known: back to `null`, as before the first event. */
+  public forget(): ApplyResult {
+    const prev = this.#value;
+    this.#value = null;
+    this.#lastUpdatedAt = undefined;
+    const changed = prev !== null;
+    if (changed) {
+      this.#notify(null, prev);
+    }
+    return { changed, prev, next: null };
+  }
+
   /**
    * Validate (writable + range/membership) and convert a JS value to its CCU
    * wire representation. ENUM is serialised as an index for HM interfaces and

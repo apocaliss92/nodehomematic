@@ -2,6 +2,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- `Homematic.refreshInterface(name)` checks one interface now: ping, register the callback again, re-read the values. Resolves `false` when any of it failed; calls made meanwhile share the run.
+- `valueUnread` event: the interface answers again after a lost link, but this value could not be read.
+- `HmLock.isKnown`: whether the CCU said locked or unlocked.
+
+### Changed
+
+- `start()` goes on with the interfaces that answer and rejects only when none does. It used to reject when one was silent. Each silent one is told as a `connection` event with a state other than `CONNECTED` before `start()` resolves (listen before you call it), and is tried until it answers; devices not known from the cache then arrive as `deviceAdded` and their values as `valueChanged`, before `CONNECTED`.
+- A value that could not be read back after a lost link reads `null`, told as `valueChanged` with `value: null` (and as `valueUnread`). It used to keep its old value silently. The same holds for a value the CCU only sends as an event: it is unknown until the next one.
+- `HmLock.isLocked` of a classic RF lock is `false` while its state is unknown. It used to be `true`.
+- A ping waits 10 s for its answer, not 60 s.
+
+### Fixed
+
+- A `start()` that fails, or is stopped half-way, releases the callback port, timers and connections. The next `start()` failed with `EADDRINUSE`, and one on the same instance resolved without having started.
+- Each interface is probed and recovered on its own. When several went away, only the first was told, and the others waited for its recovery.
+- An error during a recovery (e.g. a refused callback registration) is a failed attempt and is retried. It used to end the recovery with the interface told as `RECONNECTING` for good.
+- An interface that came back after `FAILED` is told as `CONNECTED`.
+- An interface that goes away again while its values are read back is not told as `CONNECTED`.
+- An outage of more than 3 minutes is not followed by a second, false one.
+- An interface missing from the description cache is discovered at the next start.
+- The value read at start no longer replaces a newer one pushed meanwhile, and a device the CCU lists again keeps its values.
+
 ## [0.11.1] - 2026-12-28
 
 ### Fixed

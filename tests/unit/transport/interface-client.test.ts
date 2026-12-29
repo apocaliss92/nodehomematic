@@ -119,6 +119,31 @@ describe('InterfaceClient', () => {
     expect(calls.find((c) => c.method === 'getValue')).toBeUndefined();
   });
 
+  it('a registration that worked closes the breaker an outage had opened', async () => {
+    const breaker = new CircuitBreaker();
+    for (let i = 0; i < 5; i += 1) breaker.recordFailure();
+    const subject = makeSubject({ circuitBreaker: breaker });
+    await subject.initProxy();
+    await expect(subject.getValue('VCU001:1', 'STATE')).resolves.toBe(true);
+  });
+
+  it('a ping waits 10 s, not the 60 s of the other calls', async () => {
+    const timeouts: Array<[string, number | undefined]> = [];
+    const client: XmlRpcClientLike = {
+      call: (method, _params, timeoutMs) => {
+        timeouts.push([method, timeoutMs]);
+        return Promise.resolve(true);
+      },
+    };
+    const subject = makeSubject({ client });
+    await subject.ping();
+    await subject.initProxy();
+    expect(timeouts).toEqual([
+      ['ping', 10_000],
+      ['init', undefined],
+    ]);
+  });
+
   it('a bypass call (ping) passes even with an OPEN breaker', async () => {
     const breaker = new CircuitBreaker();
     for (let i = 0; i < 5; i += 1) breaker.recordFailure();

@@ -186,6 +186,11 @@ export class DeviceDescriptionCache extends DescriptionCacheBase<DeviceData> {
     }
   }
 
+  /** Forget all descriptions of an interface. */
+  public removeInterface(interfaceId: string): void {
+    this.byInterface.delete(interfaceId);
+  }
+
   protected toData(): DeviceData {
     const data: DeviceData = {};
     for (const [iface, forIface] of this.byInterface) {
@@ -301,6 +306,11 @@ export class ParamsetDescriptionCache extends DescriptionCacheBase<ParamsetData>
         forIface.delete(channelAddress);
       }
     }
+  }
+
+  /** Forget all paramsets of an interface. */
+  public removeInterface(interfaceId: string): void {
+    this.byInterface.delete(interfaceId);
   }
 
   protected toData(): ParamsetData {

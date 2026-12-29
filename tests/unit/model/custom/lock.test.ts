@@ -38,6 +38,15 @@ describe('IpLockEntity', () => {
     expect(makeIpLock().entity.kind).toBe('lock');
   });
 
+  it('isKnown is false until LOCK_STATE says locked or unlocked', () => {
+    const { entity, lockState } = makeIpLock();
+    expect(entity.isKnown).toBe(false);
+    lockState.applyCcuValue('UNLOCKED', 1);
+    expect(entity.isKnown).toBe(true);
+    lockState.applyCcuValue('UNKNOWN', 2);
+    expect(entity.isKnown).toBe(false);
+  });
+
   it('isLocked reflects LOCK_STATE', () => {
     const { entity, lockState } = makeIpLock();
     expect(entity.isLocked).toBe(false);
@@ -106,6 +115,15 @@ describe('RfLockEntity', () => {
     expect(entity.isLocked).toBe(true);
     state.applyCcuValue(true, 2);
     expect(entity.isLocked).toBe(false);
+  });
+
+  it('an unknown STATE is neither locked nor known', () => {
+    const { entity, state } = makeRfLock();
+    expect([entity.isKnown, entity.isLocked]).toEqual([false, false]);
+    state.applyCcuValue(false, 1);
+    expect([entity.isKnown, entity.isLocked]).toEqual([true, true]);
+    state.forget();
+    expect([entity.isKnown, entity.isLocked]).toEqual([false, false]);
   });
 
   it('lock writes STATE=false', async () => {

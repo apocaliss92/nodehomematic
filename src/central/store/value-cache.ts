@@ -47,6 +47,11 @@ export class ValueCache {
     return now - entry.at > maxAgeMs;
   }
 
+  /** Drop the value of a data point: it is unknown from now on. */
+  public delete(dpk: DataPointKey): void {
+    this.store.delete(dpkToUniqueId(dpk));
+  }
+
   /** Remove all cached values. */
   public clear(): void {
     this.store.clear();

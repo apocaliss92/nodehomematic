@@ -23,6 +23,17 @@ export interface ValueReceivedEvent {
   readonly origin?: 'event' | 'seed';
 }
 
+/**
+ * A value held from before a lost link (or a refresh) could not be read again:
+ * it is unknown from now on.
+ */
+export interface ValueUnreadEvent {
+  readonly type: 'valueUnread';
+  readonly dpk: DataPointKey;
+  /** Epoch millis when the value was given up. */
+  readonly at: number;
+}
+
 /** A device was added to the registry. */
 export interface DeviceAddedEvent {
   readonly type: 'deviceAdded';
@@ -83,6 +94,7 @@ export interface ReadyEvent {
 /** Discriminated union of all central events. */
 export type CentralEvent =
   | ValueReceivedEvent
+  | ValueUnreadEvent
   | DeviceAddedEvent
   | DeviceUpdatedEvent
   | DeviceRemovedEvent
@@ -97,7 +109,7 @@ export type CentralEventType = CentralEvent['type'];
 
 /**
  * The natural routing key for an event, used by key-specific subscribers:
- * - `valueReceived` → the dpk unique id
+ * - `valueReceived` / `valueUnread` → the dpk unique id
  * - `deviceAdded` / `deviceUpdated` / `deviceRemoved` → the device address
  * - `connectionStateChanged` / `recoveryStageChanged` / `systemError` → interfaceId
  * - `devicesCreated` / `ready` → `undefined` (no natural key)
@@ -105,6 +117,7 @@ export type CentralEventType = CentralEvent['type'];
 export function eventKey(event: CentralEvent): string | undefined {
   switch (event.type) {
     case 'valueReceived':
+    case 'valueUnread':
       return dpkToUniqueId(event.dpk);
     case 'deviceAdded':
     case 'deviceUpdated':

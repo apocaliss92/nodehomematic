@@ -502,7 +502,10 @@ export interface HmLock {
   readonly kind: 'lock';
   readonly device: string;
   readonly channel: string;
+  /** `false` also while the state is unknown; see {@link HmLock.isKnown}. */
   readonly isLocked: boolean;
+  /** The CCU said locked or unlocked. `false`: neither may be assumed. */
+  readonly isKnown: boolean;
 }
 
 /**

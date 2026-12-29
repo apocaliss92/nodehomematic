@@ -81,13 +81,18 @@ export class CallbackServer {
     });
   }
 
-  /** Stop listening and release the socket. Resolves once closed. */
+  /**
+   * Stop listening and release the socket. Resolves once closed; a server that
+   * never got its port, or was stopped before, is already closed. An open
+   * connection is cut: a peer that never finishes its request must not hold the port.
+   */
   public async stop(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       this.httpServer.close((err) => {
-        if (err) reject(err);
-        else resolve();
+        if (err === undefined || isNotRunning(err)) resolve();
+        else reject(err);
       });
+      this.httpServer.closeAllConnections();
     });
   }
 
@@ -140,6 +145,10 @@ export class CallbackServer {
       return serializeFault(FAULT_INTERNAL_ERROR, errorMessage(err));
     }
   }
+}
+
+function isNotRunning(err: Error): boolean {
+  return 'code' in err && err.code === 'ERR_SERVER_NOT_RUNNING';
 }
 
 function errorMessage(err: unknown): string {

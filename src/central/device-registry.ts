@@ -70,4 +70,9 @@ export class DeviceRegistry {
   public removeDevice(address: string): void {
     this.devices.delete(address);
   }
+
+  /** Remove every device. */
+  public clear(): void {
+    this.devices.clear();
+  }
 }

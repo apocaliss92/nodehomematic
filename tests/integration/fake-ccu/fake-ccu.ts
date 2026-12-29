@@ -71,6 +71,8 @@ export interface FakeCcuOptions {
    * wipes every session. Off by default (one fixed id, never checked).
    */
   readonly strictSessions?: boolean;
+  /** Serve only {@link extraDevices}: one fake per interface needs addresses of its own. */
+  readonly onlyExtraDevices?: boolean;
 }
 
 /** One `reportValueUsage` call the fake CCU has seen. */
@@ -294,6 +296,16 @@ export class FakeCcu {
   private readonly detailNames = new Map<string, string>();
   /** When true, every XML-RPC request is refused (simulated outage). */
   private down = false;
+  /** When true, requests are accepted and never answered. */
+  private silent = false;
+  /** How many of the next callback registrations fault. */
+  private initFaults = 0;
+  /** `${address}|${parameter}` whose `getValue` faults. */
+  private readonly valueFaults = new Set<string>();
+  /** Run before each `getValue` is answered (a test changes the world mid-read). */
+  private beforeGetValue: ((address: string, parameter: string) => void) | undefined;
+  /** XML-RPC method names served or refused, in order. */
+  private readonly methodLog: string[] = [];
   /** When true, the WebUI answers HTTP 503 (a CCU still booting). */
   private webUiBooting = false;
   private readonly strictSessions: boolean;
@@ -313,7 +325,10 @@ export class FakeCcu {
   public constructor(options: FakeCcuOptions = {}) {
     this.username = options.username ?? 'Admin';
     this.password = options.password ?? 'secret';
-    this.devices = [...CANNED_DEVICES, ...(options.extraDevices ?? [])];
+    this.devices = [
+      ...(options.onlyExtraDevices === true ? [] : CANNED_DEVICES),
+      ...(options.extraDevices ?? []),
+    ];
     this.paramsets = { ...CANNED_PARAMSETS, ...(options.extraParamsets ?? {}) };
     this.failDeviceDetails = options.failDeviceDetails ?? false;
     this.strictSessions = options.strictSessions ?? false;
@@ -346,15 +361,15 @@ export class FakeCcu {
     });
   }
 
-  /** Start listening on an ephemeral port. Resolves once the socket is bound. */
-  public async start(): Promise<void> {
+  /** Start listening, on an ephemeral port unless one is given. Resolves once the socket is bound. */
+  public async start(port = 0): Promise<void> {
     await new Promise<void>((resolve, reject) => {
       const onError = (err: Error): void => {
         this.httpServer.removeListener('error', onError);
         reject(err);
       };
       this.httpServer.once('error', onError);
-      this.httpServer.listen(0, '127.0.0.1', () => {
+      this.httpServer.listen(port, '127.0.0.1', () => {
         this.httpServer.removeListener('error', onError);
         const address = this.httpServer.address() as AddressInfo | null;
         this.boundPort = address?.port ?? 0;
@@ -370,7 +385,34 @@ export class FakeCcu {
         if (err) reject(err);
         else resolve();
       });
+      this.httpServer.closeAllConnections();
     });
+  }
+
+  /** Accept requests without ever answering them (or answer again). */
+  public setSilent(silent: boolean): void {
+    this.silent = silent;
+  }
+
+  /** Make the next `count` callback registrations fault. */
+  public failNextInits(count: number): void {
+    this.initFaults = count;
+  }
+
+  /** Make `getValue` of one value fault (or answer again). */
+  public setValueFault(address: string, parameter: string, faults: boolean): void {
+    if (faults) this.valueFaults.add(valueKey(address, parameter));
+    else this.valueFaults.delete(valueKey(address, parameter));
+  }
+
+  /** Run `hook` before each `getValue` is answered. */
+  public onGetValue(hook: ((address: string, parameter: string) => void) | undefined): void {
+    this.beforeGetValue = hook;
+  }
+
+  /** How often an XML-RPC method was called. */
+  public callCount(method: string): number {
+    return this.methodLog.filter((name) => name === method).length;
   }
 
   /** The bound TCP port (meaningful only after {@link start} resolves). */
@@ -586,7 +628,8 @@ export class FakeCcu {
     if (typeof callerId !== 'string') return;
     if (this.registration === undefined) return;
     queueMicrotask(() => {
-      void this.emitEvent('CENTRAL', 'PONG', callerId);
+      // The client may be gone by now: a CCU does not mind.
+      this.emitEvent('CENTRAL', 'PONG', callerId).catch(() => undefined);
     });
   }
 
@@ -611,6 +654,7 @@ export class FakeCcu {
   // --- XML-RPC interface endpoint -----------------------------------------
 
   private handleXmlRpc(body: Buffer, res: ServerResponse): void {
+    if (this.silent) return;
     if (this.down) {
       // Simulated outage: the socket still accepts (TCP up) but the RPC layer
       // is unavailable. Mirrors a CCU mid-restart.
@@ -641,6 +685,7 @@ export class FakeCcu {
   }
 
   private dispatchXmlRpc(method: string, params: readonly XmlRpcValue[]): XmlRpcValue {
+    this.methodLog.push(method);
     switch (method) {
       case 'init':
         return this.handleInit(params);
@@ -693,6 +738,10 @@ export class FakeCcu {
   private handleInit(params: readonly XmlRpcValue[]): XmlRpcValue {
     const callbackUrl = asString(params[0], 'init url');
     if (params.length >= 2) {
+      if (this.initFaults > 0) {
+        this.initFaults -= 1;
+        throw new Error('init refused');
+      }
       this.registration = { callbackUrl, interfaceId: asString(params[1], 'init interfaceId') };
     } else {
       this.deregistration = callbackUrl;
@@ -743,6 +792,8 @@ export class FakeCcu {
     const description = this.paramsets[`${channelAddress}|${paramsetKey}`] ?? {};
     const result: Record<string, XmlRpcValue> = {};
     for (const [parameter, data] of Object.entries(description)) {
+      // A CCU answers only what can be read, not key presses or event-only values.
+      if (((data.OPERATIONS ?? 0) & 1) === 0) continue;
       const stored = this.values.get(valueKey(channelAddress, parameter));
       result[parameter] = stored ?? data.DEFAULT ?? 0;
     }
@@ -857,6 +908,8 @@ export class FakeCcu {
   private handleGetValue(params: readonly XmlRpcValue[]): XmlRpcValue {
     const address = asString(params[0], 'getValue address');
     const parameter = asString(params[1], 'getValue parameter');
+    this.beforeGetValue?.(address, parameter);
+    if (this.valueFaults.has(valueKey(address, parameter))) throw new Error('value not readable');
     const stored = this.values.get(valueKey(address, parameter));
     // Default canned value when nothing has been set yet.
     return stored ?? true;

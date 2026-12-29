@@ -19,11 +19,32 @@ export interface ValueChangedEvent {
   readonly channel: string;
   /** Parameter name, e.g. `STATE`. */
   readonly parameter: string;
-  /** New converted value. */
+  /** New converted value; `null` when it is no longer known (see {@link ValueUnreadEvent}). */
   readonly value: HmValue;
   /** Previous converted value. */
   readonly prevValue: HmValue;
   /** Epoch-ms timestamp of the change. */
+  readonly ts: number;
+}
+
+/**
+ * Payload of `valueUnread`: after a lost link (or in `refreshInterface()`) the
+ * interface answers again, but this value could not be read. It reads `null`
+ * until the CCU sends or answers it; when it was known before, a `valueChanged`
+ * with `value: null` follows.
+ */
+export interface ValueUnreadEvent {
+  /** Stable data-point id (dpk encoded). */
+  readonly dpId: string;
+  /** Device address, e.g. `VCU0000001`. */
+  readonly device: string;
+  /** Channel address, e.g. `VCU0000001:1`. */
+  readonly channel: string;
+  /** Parameter name, e.g. `STATE`. */
+  readonly parameter: string;
+  /** The value that is no longer known to be true; `null` when none was. */
+  readonly prevValue: HmValue;
+  /** Epoch-ms timestamp. */
   readonly ts: number;
 }
 
@@ -51,13 +72,21 @@ export interface DeviceUpdatedEvent extends DeviceEvent {
 
 /** Payload of an interface connection-state change. */
 export interface ConnectionEvent {
+  /** `<centralName>-<interface>`, e.g. `nodehomematic-HmIP-RF`. */
   readonly interfaceId: string;
+  /**
+   * `CONNECTED`: the callback is registered and the values were read again. Any
+   * other state (`RECONNECTING`; `FAILED` after several attempts, which go on):
+   * the interface does not answer, and its values are those from before.
+   */
   readonly state: string;
 }
 
 /** The typed map of public events to their payloads. */
 export type HomematicEventMap = {
   valueChanged: ValueChangedEvent;
+  /** A value could not be read after a lost link; see {@link ValueUnreadEvent}. */
+  valueUnread: ValueUnreadEvent;
   deviceAdded: DeviceEvent;
   /** A known device was re-discovered; see {@link DeviceUpdatedEvent}. */
   deviceUpdated: DeviceUpdatedEvent;

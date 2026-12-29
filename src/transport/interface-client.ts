@@ -44,7 +44,7 @@ type ParamsetTarget = ParamsetKey | (string & {});
  * {@link XmlRpcClient} implements it; tests can inject a fake.
  */
 export interface XmlRpcClientLike {
-  call(method: string, params: readonly XmlRpcValue[]): Promise<XmlRpcValue>;
+  call(method: string, params: readonly XmlRpcValue[], timeoutMs?: number): Promise<XmlRpcValue>;
 }
 
 /** Factory used to build the underlying XML-RPC client (overridable in tests). */
@@ -122,17 +122,8 @@ const BYPASS_METHODS = new Set<string>([
 
 interface CallGuardOptions {
   readonly bypassBreaker?: boolean;
+  readonly timeoutMs?: number;
 }
-
-// `tls` is encoded in the URL scheme already, so the default factory ignores it.
-const defaultMakeClient: XmlRpcClientFactory = (
-  url: string,
-  auth: BasicAuth | undefined,
-): XmlRpcClientLike => {
-  const options =
-    auth === undefined ? { url, timeoutMs: TIMEOUTS.rpc } : { url, auth, timeoutMs: TIMEOUTS.rpc };
-  return new XmlRpcClient(options);
-};
 
 export class InterfaceClient {
   private readonly centralName: string;
@@ -140,6 +131,7 @@ export class InterfaceClient {
   private readonly callbackUrlProvider: () => string;
   private readonly breaker: CircuitBreaker;
   private readonly retryOptions: Partial<RetryOptions>;
+  private readonly timeoutMs: number;
   private readonly coalescer = new RequestCoalescer();
   private readonly machine = new ConnectionStateMachine(ClientState.CREATED);
   // Phase 1 simplification: aiohomematic uses two proxies (one for reads, one
@@ -153,6 +145,7 @@ export class InterfaceClient {
     this.callbackUrlProvider = options.callbackUrlProvider;
     this.breaker = options.circuitBreaker ?? new CircuitBreaker();
     this.retryOptions = options.retryOptions ?? {};
+    this.timeoutMs = options.timeoutMs ?? TIMEOUTS.rpc;
 
     const tls = options.tls ?? false;
     const ports = INTERFACE_PORTS[options.interface];
@@ -161,8 +154,10 @@ export class InterfaceClient {
     // Most interfaces serve XML-RPC at the root; VirtualDevices uses `/groups`.
     const path = options.path ?? '/';
     const url = `${scheme}://${options.host}:${port}${path}`;
-    const makeClient = options.makeClient ?? defaultMakeClient;
-    this.client = makeClient(url, options.auth, tls);
+    const { auth } = options;
+    this.client =
+      options.makeClient?.(url, auth, tls) ??
+      new XmlRpcClient({ url, timeoutMs: this.timeoutMs, ...(auth !== undefined ? { auth } : {}) });
   }
 
   /** Interface id used to register the callback proxy: `{centralName}-{interface}`. */
@@ -183,7 +178,8 @@ export class InterfaceClient {
   /**
    * Register the callback proxy with the CCU: `init(callbackUrl, interfaceId)`.
    * Drives the state machine through the valid path to CONNECTED, or to FAILED
-   * on error.
+   * on error. An interface that accepted it answers again, so the breaker's
+   * memory of its outage is dropped.
    */
   public async initProxy(): Promise<void> {
     this.markInitializing();
@@ -193,6 +189,7 @@ export class InterfaceClient {
         bypassBreaker: true,
       });
       this.machine.transitionTo(ClientState.CONNECTED, 'initProxy ok');
+      this.breaker.reset();
     } catch (err) {
       this.machine.transitionTo(ClientState.FAILED, 'initProxy failed');
       throw err;
@@ -211,10 +208,11 @@ export class InterfaceClient {
     }
   }
 
-  /** Liveness probe: `ping(callerId)` → bool. */
+  /** Liveness probe: `ping(callerId)` → bool. Waits {@link TIMEOUTS.ping} at most. */
   public async ping(callerId?: string): Promise<boolean> {
     const result = await this.callGuarded('ping', [callerId ?? this.interfaceId], {
       bypassBreaker: true,
+      timeoutMs: Math.min(TIMEOUTS.ping, this.timeoutMs),
     });
     return result === true;
   }
@@ -487,7 +485,7 @@ export class InterfaceClient {
   ): Promise<XmlRpcValue> {
     const bypass = options.bypassBreaker || BYPASS_METHODS.has(method);
     if (bypass) {
-      return this.client.call(method, params);
+      return this.client.call(method, params, options.timeoutMs);
     }
 
     if (!this.breaker.isAvailable()) {

@@ -12,6 +12,7 @@ import { CentralUnit } from '../../../src/central/central-unit.js';
 import type { InterfaceClient } from '../../../src/transport/interface-client.js';
 import { InMemoryStorageBackend } from '../../../src/central/store/storage-backend.js';
 import { Interface, ParamsetKey } from '../../../src/support/constants.js';
+import { serializeMethodCall } from '../../../src/transport/xmlrpc/serialize.js';
 import { makeDpk } from '../../../src/support/dpk.js';
 import type { DeviceDescription, ParameterData } from '../../../src/transport/xmlrpc/types.js';
 
@@ -31,6 +32,9 @@ const PARAMSETS: Readonly<Record<string, Record<string, ParameterData>>> = {
 
 /** Stub InterfaceClient: serves discovery; channel `VCU1:2` faults on getParamset. */
 class StubClient {
+  /** Runs while `getParamset(VCU1:1)` is answered. */
+  public beforeAnswer: () => Promise<void> = () => Promise.resolve();
+
   public constructor(private readonly id: string) {}
   public get interfaceId(): string {
     return this.id;
@@ -50,11 +54,12 @@ class StubClient {
   ): Promise<Record<string, ParameterData>> {
     return Promise.resolve(PARAMSETS[`${channelAddress}|${paramsetKey}`] ?? {});
   }
-  public getParamset(channelAddress: string): Promise<Record<string, unknown>> {
+  public async getParamset(channelAddress: string): Promise<Record<string, unknown>> {
     if (channelAddress === 'VCU1:2') {
-      return Promise.reject(new Error('channel does not support getParamset VALUES'));
+      throw new Error('channel does not support getParamset VALUES');
     }
-    return Promise.resolve({ STATE: true });
+    await this.beforeAnswer();
+    return { STATE: true };
   }
   public ping(): Promise<boolean> {
     return Promise.resolve(true);
@@ -85,6 +90,15 @@ describe('CentralUnit initial-value seeding', () => {
 
   afterEach(async () => {
     await central.stop();
+  });
+
+  it('keeps a value pushed while the older one was being read', async () => {
+    stub.beforeAnswer = async () => {
+      const push = serializeMethodCall('event', [INTERFACE_ID, 'VCU1:1', 'STATE', false]);
+      await fetch(`http://127.0.0.1:${central.callbackPort}/`, { method: 'POST', body: push });
+    };
+    await central.start();
+    expect(central.getValue(makeDpk(INTERFACE_ID, 'VCU1:1', 'VALUES', 'STATE'))).toBe(false);
   });
 
   it('seeds the working channel, tolerates the failing one, and logs a summary', async () => {

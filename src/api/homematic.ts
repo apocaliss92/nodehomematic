@@ -19,6 +19,7 @@ import type { CcuManagement } from '../central/management/ccu-management.js';
 import type { SystemVariable } from '../central/hub/sysvar.js';
 import type { HmProgramRecord } from '../central/hub/program.js';
 import type { InterfaceClient } from '../transport/interface-client.js';
+import { ClientState } from '../transport/resilience/state-machine.js';
 import type { StorageBackend } from '../central/store/storage-backend.js';
 import type { DeviceNode } from '../central/graph.js';
 import type { ParameterData } from '../transport/xmlrpc/types.js';
@@ -345,7 +346,13 @@ export class Homematic {
 
   // --- lifecycle ------------------------------------------------------------
 
-  /** Start the central, build the model from its registry, and subscribe. */
+  /**
+   * Connect, discover the devices and read their values. Goes on with the
+   * interfaces that answer: each other one is told as a `connection` event that
+   * is not `CONNECTED` and tried until it answers, then its devices arrive as
+   * `deviceAdded`. Rejects only when NO interface answers, with the callback
+   * port and every timer released.
+   */
   public async start(): Promise<void> {
     if (this.#started) return;
     this.#started = true;
@@ -358,11 +365,14 @@ export class Homematic {
       // points from the central's value cache so devices() shows values
       // immediately. Live pushes flow through the valueReceived subscription.
       this.#backfillSeededValues();
+      this.#tellMissingInterfaces();
       await this.#initHub();
     } catch (error: unknown) {
       // Roll back so a failed start does not wedge the facade: a subsequent
       // start() attempt is allowed (and will call central.start() again).
       this.#started = false;
+      this.#unsubscribe();
+      await this.#central.stop();
       throw error;
     }
   }
@@ -371,8 +381,7 @@ export class Homematic {
   public async stop(): Promise<void> {
     if (!this.#started) return;
     this.#started = false;
-    for (const off of this.#unsubscribers) off();
-    this.#unsubscribers.length = 0;
+    this.#unsubscribe();
     await this.#central.stop();
     this.#dataPointsById.clear();
     this.#devicesByAddress.clear();
@@ -385,6 +394,26 @@ export class Homematic {
     this.#roomsByDevice.clear();
     this.#functionsByDevice.clear();
     this.#renamedNames.clear();
+  }
+
+  /**
+   * Check one interface now: ping it, register the callback again and re-read
+   * its values (`name` as given in `interfaces`, e.g. `'HmIP-RF'`). Resolves
+   * `true` when all of it worked. `false` means one of it failed: a value that
+   * could not be read is told as `valueUnread` and reads `null`; an interface
+   * that does not answer is told as a `connection` event and recovered.
+   * Calls made while one is running share it. Throws {@link ValidationError}
+   * for an interface that is not configured or before `start()`.
+   */
+  public async refreshInterface(name: string): Promise<boolean> {
+    const iface = toInterface(name);
+    if (!this.#started) {
+      throw new ValidationError('Homematic is not started; call start() first.');
+    }
+    if (!this.#central.hasInterface(iface)) {
+      throw new ValidationError(`Interface "${name}" is not configured.`);
+    }
+    return this.#central.refreshInterface(iface);
   }
 
   // --- public read surface --------------------------------------------------
@@ -417,7 +446,10 @@ export class Homematic {
     for (const [address, name] of details.nameByAddress) this.#renamedNames.set(address, name);
   }
 
-  /** Current value of a data point (resolving the ref). */
+  /**
+   * Current value of a data point (resolving the ref). `null` while it is not
+   * known: never read, or not readable any more after a lost link.
+   */
   public getValue(ref: DataPointRef): HmValue {
     return this.#resolveDataPoint(ref).value;
   }
@@ -1347,6 +1379,17 @@ export class Homematic {
     this.#devicesByAddress.delete(address);
   }
 
+  #unsubscribe(): void {
+    for (const off of this.#unsubscribers.splice(0)) off();
+  }
+
+  /** The interfaces that did not answer the start were found out before anyone could listen. */
+  #tellMissingInterfaces(): void {
+    for (const { interfaceId, state } of this.#central.connections()) {
+      if (state !== ClientState.CONNECTED) this.#emitter.emit('connection', { interfaceId, state });
+    }
+  }
+
   #subscribe(): void {
     const bus = this.#central.eventBus;
     this.#unsubscribers.push(
@@ -1354,6 +1397,10 @@ export class Homematic {
         type: 'valueReceived',
         handler: (event) =>
           this.#onValueReceived(event.dpk, event.value, event.receivedAt, event.origin === 'event'),
+      }),
+      bus.subscribe({
+        type: 'valueUnread',
+        handler: (event) => this.#onValueUnread(event.dpk, event.at),
       }),
       bus.subscribe({
         type: 'deviceAdded',
@@ -1429,11 +1476,33 @@ export class Homematic {
     });
   }
 
+  /** A value could not be read again: it is `null` from now on, and that is told. */
+  #onValueUnread(dpk: DataPointKey, at: number): void {
+    const dp = this.#dataPointsById.get(dpkToUniqueId(dpk));
+    if (dp === undefined) return;
+    const { changed, prev } = dp.forget();
+    const channel = dp.dpk.channelAddress;
+    const point = {
+      dpId: dp.id,
+      device: deviceAddressOf(channel),
+      channel,
+      parameter: dp.parameter,
+      prevValue: prev,
+      ts: at,
+    };
+    this.#emitter.emit('valueUnread', point);
+    if (changed) this.#emitter.emit('valueChanged', { ...point, value: null });
+  }
+
   #onDeviceAdded(address: string): void {
     const node = this.#central.registry.get(address);
     if (node !== undefined) {
+      const known = this.#devicesByAddress.has(address);
       this.#removeDevice(address);
-      this.#indexDevice(buildDevice(node));
+      const device = buildDevice(node);
+      this.#indexDevice(device);
+      // The CCU lists known devices as new after a registration: they keep their values.
+      if (known) this.#backfillSeededValues(device.allDataPoints());
     }
     this.#rebuildCustomEntities();
     this.#emitter.emit('deviceAdded', { device: address });
@@ -1768,7 +1837,13 @@ function toHmCustomEntity(entity: CustomEntity): HmCustomEntity {
     };
   }
   if (entity instanceof IpLockEntity || entity instanceof RfLockEntity) {
-    return { kind: 'lock', device, channel, isLocked: entity.isLocked };
+    return {
+      kind: 'lock',
+      device,
+      channel,
+      isLocked: entity.isLocked,
+      isKnown: entity.isKnown,
+    };
   }
   throw new ValidationError(`Unsupported custom entity kind "${entity.kind}".`);
 }

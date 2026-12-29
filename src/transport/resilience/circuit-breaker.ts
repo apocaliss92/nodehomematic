@@ -100,6 +100,11 @@ export class CircuitBreaker {
     }
   }
 
+  /** Close the breaker and forget its failures: the backend is known to answer again. */
+  public reset(): void {
+    this.toClosed();
+  }
+
   /**
    * Hook invoked when a non-bypass call was rejected because the breaker was
    * unavailable. Kept minimal (a counter) for observability.

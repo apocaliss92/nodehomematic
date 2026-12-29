@@ -18,7 +18,7 @@ function buildHooks(overrides: Partial<RecoveryHooks> = {}): RecoveryHooks {
     tcpCheck: async () => true,
     rpcCheck: async () => true,
     doReconnect: async () => {},
-    reloadData: async () => {},
+    reloadData: async () => true,
     hasExistingClient: () => true,
     ...overrides,
   };
@@ -170,6 +170,86 @@ describe('central/connection/ConnectionRecovery', () => {
     expect(reconnectCount).toBe(1);
 
     recovery.stop();
+  });
+
+  it('holds no slot while it waits or probes: one interface away delays no other', async () => {
+    const recovery = new ConnectionRecovery({
+      eventBus: new EventBus(),
+      maxConcurrent: 1,
+      sleep: async () => {},
+      hooks: buildHooks({
+        rpcCheck: (id) => (id === 'away' ? new Promise(() => {}) : Promise.resolve(true)),
+      }),
+    });
+    void recovery.recover('away');
+    await expect(recovery.recover('back')).resolves.toBe(true);
+    recovery.stop();
+  });
+
+  it('brings up at most four interfaces at once by default', async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const recovery = new ConnectionRecovery({
+      eventBus: new EventBus(),
+      sleep: async () => {},
+      hooks: buildHooks({
+        reloadData: async () => {
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((resolve) => setImmediate(resolve));
+          inFlight--;
+          return true;
+        },
+      }),
+    });
+    const all = ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => recovery.recover(id));
+    await expect(Promise.all(all)).resolves.toEqual(Array(6).fill(true));
+    expect(maxInFlight).toBe(4);
+  });
+
+  it('a step that throws is a failed attempt: reported, retried, then given up and still tried', async () => {
+    const timers: Array<() => void> = [];
+    const told: string[] = [];
+    let broken = true;
+    const recovery = new ConnectionRecovery({
+      eventBus: new EventBus(),
+      sleep: async () => {},
+      maxAttempts: 2,
+      setTimer: (cb) => {
+        timers.push(cb);
+        return 0 as unknown as ReturnType<typeof setTimeout>;
+      },
+      clearTimer: () => {},
+      hooks: buildHooks({
+        doReconnect: async () => {
+          if (broken) throw new Error('init refused');
+        },
+        attemptFailed: (_id, error) => void told.push(String(error)),
+        gaveUp: (id) => void told.push(`${id} gave up`),
+        restored: (id) => void told.push(`${id} restored`),
+      }),
+    });
+    await expect(recovery.recover('a')).resolves.toBe(false);
+    expect(told).toEqual(['Error: init refused', 'Error: init refused', 'a gave up']);
+    expect(recovery.isRecovering('a')).toBe(true);
+
+    broken = false;
+    timers[0]!();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(told.at(-1)).toBe('a restored');
+    expect(recovery.isRecovering('a')).toBe(false);
+    recovery.stop();
+  });
+
+  it('stop ends a recovery that waits', async () => {
+    const recovery = new ConnectionRecovery({
+      eventBus: new EventBus(),
+      sleep: () => new Promise(() => {}),
+      hooks: buildHooks(),
+    });
+    const outcome = recovery.recover('a');
+    recovery.stop();
+    await expect(outcome).resolves.toBe(false);
   });
 
   it('stop cancels the heartbeat timer', async () => {

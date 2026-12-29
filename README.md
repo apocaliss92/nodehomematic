@@ -10,7 +10,7 @@ Node.js/TypeScript port of [aiohomematic](https://github.com/sukramj/aiohomemati
 - JSON-RPC client to the CCU WebUI (device and channel names, system variables, programs) + ReGa scripts (rooms/functions, descriptions).
 - **Central links** for button channels (`reportValueUsage` / `PRESS_SHORT`), so `PRESS_*` events reach the client, plus `getLinks` for direct links.
 - Callback server to receive event push notifications from the CCU.
-- **Rock-solid** reconnection (health-ping + ping/pong + re-init with backoff + value re-sync).
+- **Rock-solid** reconnection, each interface on its own (health-ping + ping/pong + re-init with backoff + value re-sync).
 - Automatic discovery of devices, channels and data points + persistent description cache + seeding of initial values at startup.
 - Event-driven, system-agnostic public API: global `valueChanged` stream + validated `setValue`.
 - Typed **custom entities**: Climate (thermostats and heating groups), Switch, Light/Dimmer, Cover/Blind, Lock.
@@ -87,8 +87,10 @@ await hm.stop();
 
 ## Public API (summary)
 
-- **Lifecycle:** `start()`, `stop()`.
-- **Events** (`on`/`once`/`off`): `valueChanged`, `deviceAdded`, `deviceUpdated` (a known device the CCU still lists was re-discovered after an `updateDevice`; an unknown or no-longer-listed address emits nothing; the payload's `snapshot` replaces older `HmDevice` objects, which are not mutated), `deviceRemoved`, `connection`, `ready`, `error`.
+- **Lifecycle:** `start()`, `stop()`. `start()` goes on with the interfaces that answer and rejects only when none does; add your listeners before it, so a silent interface is told (see below).
+- **Connection:** the `connection` event (`{ interfaceId, state }`, `interfaceId` = `<centralName>-<interface>`) is told per interface. `CONNECTED` comes after the callback was registered and the values were read again. With any other state (`RECONNECTING`, `FAILED`) the interface does not answer and `getValue()` returns what was known before; it is tried until it answers. An interface that is up when `start()` resolves gets no event. `refreshInterface(name)` → `boolean` checks one interface now: ping, register the callback, re-read the values.
+- **Unknown values** are `null`: never read, or not readable after a lost link. The latter is told as `valueUnread` and, when the value was known before, as `valueChanged` with `value: null`. A lock snapshot has `isKnown`; `isLocked` is `false` while it is `false`.
+- **Events** (`on`/`once`/`off`): `valueChanged`, `valueUnread`, `deviceAdded`, `deviceUpdated` (a known device the CCU still lists was re-discovered after an `updateDevice`; an unknown or no-longer-listed address emits nothing; the payload's `snapshot` replaces older `HmDevice` objects, which are not mutated), `deviceRemoved`, `connection`, `ready`, `error`.
 - **State:** `devices()`, `getValue(ref)`, `setValue(ref, value)` (`ref` = data point id or `{ device, channel, parameter }`). `HmDevice.name` and `HmChannel.name` are `string | null` (CCU `Device.listAllDetail`; `null` if the CCU has no name or the read failed — never the address). A failed name read does not fail `start()`.
 - **Key event programs** (_WebUI_, `ReGa.runScript`): `ensureKeyEventProgram({ name, channelAddresses, parameters? })` creates or rewrites a program whose conditions are `PRESS_SHORT` / `PRESS_LONG` (or the given subset) on update of those channels, so a HmIP device sends key presses. `getKeyEventProgram(name)` and `removeKeyEventProgram(name)` read and delete it by name. Two programs with the same name are refused (`ValidationError` with the ids). `deleteProgram(programId)` deletes any one program by its ReGa id (`{ removed: false }` when the id is missing or is not a program).
 - **Links:** `getChannelLinkState(channelAddress)` → `{ central, links: { sender, receiver, name }[] }`. `central` is XML-RPC `getMetadata(address, "reportValueUsageData")` with `PRESS_SHORT > 0`. `links` is `getLinks(address, 0)`. `createCentralLink(channelAddress)` sends `reportValueUsage(address, "PRESS_SHORT", 1)` and is a no-op when a central link already exists. `removeCentralLink(channelAddress)` sends ref counter `0` and is a no-op when none exists. The same calls are used on HmIP-RF and BidCos-RF. A refusal is a `ClientError`.
