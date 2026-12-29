@@ -81,6 +81,7 @@ export type {
   HomematicEventMap,
   ValueChangedEvent,
   ValueUnreadEvent,
+  ValueConfirmedEvent,
   DeviceEvent,
   DeviceUpdatedEvent,
   ConnectionEvent,

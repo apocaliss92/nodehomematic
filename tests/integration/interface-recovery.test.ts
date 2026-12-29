@@ -352,6 +352,70 @@ describe('the values of an interface that was away', () => {
     await expect(built.hm.refreshInterface('HmIP-RF')).resolves.toBe(true);
   });
 
+  it('that are told as unconfirmed are confirmed once by an event that changes nothing', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    await vi.waitFor(() => expect(built.hm.getValue(REPORT_A)).toBe(7));
+    for (let round = 0; round < 2; round += 1) {
+      await outage(a, built, () => undefined);
+      built.told.length = 0;
+      await a.emitEvent('A1:1', 'REPORT', 7);
+      await a.emitEvent('A1:1', 'REPORT', 7);
+      expect(built.told).toEqual(['A1 REPORT confirmed 7']);
+    }
+  });
+
+  it('confirms before CONNECTED what an event brought during the recovery', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    await vi.waitFor(() => expect(built.hm.getValue(REPORT_A)).toBe(7));
+    await outage(a, built, () => undefined); // told as unconfirmed, no event since
+    built.central.eventBus.subscribe({
+      type: 'recoveryStageChanged',
+      handler: async ({ stage }) => {
+        if (stage === 'DATA_LOADING') await a.emitEvent('A1:1', 'REPORT', 7);
+      },
+    });
+    await outage(a, built, () => undefined);
+    expect(built.told).toEqual([
+      'HmIP-RF RECONNECTING',
+      'A1 REPORT confirmed 7',
+      'HmIP-RF CONNECTED',
+    ]);
+  });
+
+  it('are confirmed after a quiet read of an interface that was not lost', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    await vi.waitFor(() => expect(built.hm.getValue(REPORT_A)).toBe(7));
+    built.told.length = 0;
+    await built.hm.refreshInterface('HmIP-RF');
+    await built.hm.refreshInterface('HmIP-RF');
+    await a.emitEvent('A1:1', 'REPORT', 7);
+    expect(built.told).toEqual([
+      'A1 REPORT unconfirmed',
+      'A1 REPORT unconfirmed',
+      'A1 REPORT confirmed 7',
+    ]);
+  });
+
+  it('that could not be read are told as changed, not confirmed, once read as before', async () => {
+    const a = await fakeInterface('A1');
+    const built = rig({ ports: { [HMIP]: a.port } });
+    await built.hm.start();
+    a.setValueFault('A1:1', 'STATE', true);
+    await built.hm.refreshInterface('HmIP-RF');
+    a.setValueFault('A1:1', 'STATE', false);
+    await built.hm.refreshInterface('HmIP-RF');
+    expect(built.told).toEqual(['A1 STATE unread', 'A1 STATE=null', 'A1 STATE=false']);
+  });
+
   it('keep what was pushed since the callback was registered, although the read failed', async () => {
     const a = await fakeInterface('A1');
     const built = rig({ ports: { [HMIP]: a.port } });

@@ -15,7 +15,7 @@ import type { InterfaceClient } from '../../../src/transport/interface-client.js
 import { InMemoryStorageBackend } from '../../../src/central/store/storage-backend.js';
 import { Interface, ParamsetKey } from '../../../src/support/constants.js';
 import { ValidationError, DescriptionNotFoundError } from '../../../src/support/errors.js';
-import { makeDpk } from '../../../src/support/dpk.js';
+import { dpkToUniqueId, makeDpk } from '../../../src/support/dpk.js';
 import type {
   DeviceDescription,
   ParameterData,
@@ -157,6 +157,58 @@ describe('Homematic facade', () => {
     const dpk = makeDpk(INTERFACE_ID, 'VCU1:1', ParamsetKey.VALUES, parameter);
     await central.eventBus.publish({ type: 'valueReceived', dpk, value, receivedAt: at, origin });
   }
+
+  describe('valueConfirmed', () => {
+    const LEVEL = makeDpk(INTERFACE_ID, 'VCU1:1', ParamsetKey.VALUES, 'LEVEL');
+    let confirmed: unknown[];
+    let changed: unknown[];
+
+    beforeEach(async () => {
+      confirmed = [];
+      changed = [];
+      await pushValue('LEVEL', 0.5, 1);
+      hm.on('valueConfirmed', (e) => confirmed.push(e));
+      hm.on('valueChanged', (e) => changed.push(e.value));
+    });
+
+    const unread = () =>
+      central.eventBus.publish({ type: 'valueUnread', dpk: LEVEL, kept: true, at: 2 });
+
+    it.each(['event', 'seed'] as const)('is told once for an unchanged %s', async (origin) => {
+      await unread();
+      await pushValue('LEVEL', 0.5, 3, origin);
+      await pushValue('LEVEL', 0.5, 4, origin);
+      expect(confirmed).toEqual([
+        {
+          dpId: dpkToUniqueId(LEVEL),
+          device: 'VCU1',
+          channel: 'VCU1:1',
+          parameter: 'LEVEL',
+          value: 0.5,
+          ts: 3,
+        },
+      ]);
+      expect(changed).toEqual([]);
+    });
+
+    it('is not told for a changed value, nor for one never told as unread', async () => {
+      await pushValue('LEVEL', 0.5, 2);
+      await unread();
+      await pushValue('LEVEL', 0.7, 3);
+      await pushValue('LEVEL', 0.7, 4);
+      expect(confirmed).toEqual([]);
+      expect(changed).toEqual([0.7]);
+    });
+
+    it('does not carry over to the next start', async () => {
+      await unread();
+      await hm.stop();
+      stub.masterValues = { STATE: false, LEVEL: 0.5 }; // what the next start reads
+      await hm.start();
+      await pushValue('LEVEL', 0.5, 3);
+      expect(confirmed).toEqual([]);
+    });
+  });
 
   it('emits every pushed key press, although each one carries the same true', async () => {
     const presses: number[] = [];

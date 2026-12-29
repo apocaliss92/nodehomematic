@@ -6,6 +6,7 @@
 
 - `Homematic.refreshInterface(name)` checks one interface now: ping, register the callback again, re-read the values. Resolves `false` when any of it failed; calls made meanwhile share the run.
 - `valueUnread` event: the interface answers again after a lost link, but whether this value is still true is not known. `kept: false`: it could not be read and is `null` now. `kept: true`: the CCU only sends it as an event, so `getValue()` still returns the old one.
+- `valueConfirmed` event: a value told as `valueUnread` is known again and unchanged. Told once, before `CONNECTED` when it happens during a recovery. A value that differs is told as `valueChanged` alone.
 - `HmLock.isKnown`: whether the CCU said locked or unlocked. The library always sets it; it is optional in the type, so code that builds an `HmLock` still compiles.
 
 ### Changed

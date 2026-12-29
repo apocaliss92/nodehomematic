@@ -148,5 +148,8 @@ export function buildRig(options: RigOptions): Rig {
   hm.on('valueUnread', (e) =>
     told.push(`${e.device} ${e.parameter} ${e.kept ? 'unconfirmed' : 'unread'}`),
   );
+  hm.on('valueConfirmed', (e) =>
+    told.push(`${e.device} ${e.parameter} confirmed ${String(e.value)}`),
+  );
   return { hm, central, waits, told };
 }

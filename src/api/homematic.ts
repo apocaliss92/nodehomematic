@@ -286,6 +286,8 @@ export class Homematic {
   /** `device:channel` → live custom entity, for command routing. */
   readonly #customEntitiesByKey = new Map<string, CustomEntity>();
 
+  /** Ids of the values told as `valueUnread` that are not known again yet. */
+  readonly #toldUnread = new Set<string>();
   readonly #unsubscribers: Array<() => void> = [];
   #started = false;
 
@@ -356,6 +358,7 @@ export class Homematic {
   public async start(): Promise<void> {
     if (this.#started) return;
     this.#started = true;
+    this.#toldUnread.clear();
     try {
       await this.#central.start();
       this.#rebuildModel(this.#central.registry.getAll());
@@ -1471,17 +1474,21 @@ export class Homematic {
     if (dp === undefined) return;
     const result = dp.applyCcuValue(value, receivedAt);
     const occurrence = dp.type === ParameterType.ACTION;
-    if (occurrence ? !pushed : !result.changed) return;
+    // One that cannot be converted is still not known.
+    const knownAgain = result.next !== null && this.#toldUnread.delete(dp.id);
+    const isTold = occurrence ? pushed : result.changed;
+    if (!isTold && !knownAgain) return;
     const channel = dp.dpk.channelAddress;
-    this.#emitter.emit('valueChanged', {
+    const point = {
       dpId: dp.id,
       device: deviceAddressOf(channel),
       channel,
       parameter: dp.parameter,
       value: result.next,
-      prevValue: result.prev,
       ts: receivedAt,
-    });
+    };
+    if (isTold) this.#emitter.emit('valueChanged', { ...point, prevValue: result.prev });
+    else this.#emitter.emit('valueConfirmed', point);
   }
 
   /** A value was not read again: it is `null` from now on unless `kept`, and that is told. */
@@ -1498,6 +1505,7 @@ export class Homematic {
       prevValue: prev,
       ts: at,
     };
+    this.#toldUnread.add(dp.id);
     this.#emitter.emit('valueUnread', { ...point, kept });
     if (changed) this.#emitter.emit('valueChanged', { ...point, value: null });
   }

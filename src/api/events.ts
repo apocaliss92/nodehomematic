@@ -36,7 +36,8 @@ export interface ValueChangedEvent {
  *   `valueChanged` with `value: null` follows.
  * - `kept: true`: the CCU never lets it be read, only sends it as an event.
  *   `getValue()` returns the old value until the next event, which is told as
- *   `valueChanged` only when it differs. Whether to trust it is up to you.
+ *   `valueChanged` when it differs, else as {@link ValueConfirmedEvent}. Whether
+ *   to trust it until then is up to you.
  */
 export interface ValueUnreadEvent {
   /** Stable data-point id (dpk encoded). */
@@ -52,6 +53,32 @@ export interface ValueUnreadEvent {
   /** Whether `getValue()` still returns `prevValue`. */
   readonly kept: boolean;
   /** Epoch-ms timestamp. */
+  readonly ts: number;
+}
+
+/**
+ * Payload of `valueConfirmed`: a value told as `valueUnread` is known again, by an
+ * event or a read, and is what it was. A value that differs, or that was `null`
+ * meanwhile (`kept: false`), is told as `valueChanged` alone.
+ *
+ * Told once, however often the value was told as unread since it was last known.
+ * An interface that comes back is told as `CONNECTED` after the `valueUnread`,
+ * `valueChanged` and `valueConfirmed` of its recovery; a value that becomes known
+ * later is told then. Without a lost link (`refreshInterface()`, a quiet
+ * registration) there is no `connection` event, only these.
+ */
+export interface ValueConfirmedEvent {
+  /** Stable data-point id (dpk encoded). */
+  readonly dpId: string;
+  /** Device address, e.g. `VCU0000001`. */
+  readonly device: string;
+  /** Channel address, e.g. `VCU0000001:1`. */
+  readonly channel: string;
+  /** Parameter name, e.g. `STATE`. */
+  readonly parameter: string;
+  /** The value, unchanged. */
+  readonly value: HmValue;
+  /** Epoch-ms timestamp of the event or read. */
   readonly ts: number;
 }
 
@@ -95,6 +122,8 @@ export type HomematicEventMap = {
   valueChanged: ValueChangedEvent;
   /** A value could not be read after a lost link; see {@link ValueUnreadEvent}. */
   valueUnread: ValueUnreadEvent;
+  /** A value told as unread is known again and unchanged; see {@link ValueConfirmedEvent}. */
+  valueConfirmed: ValueConfirmedEvent;
   deviceAdded: DeviceEvent;
   /** A known device was re-discovered; see {@link DeviceUpdatedEvent}. */
   deviceUpdated: DeviceUpdatedEvent;
